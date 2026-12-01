@@ -359,6 +359,73 @@ class AuthorizationCollectionTests(unittest.TestCase):
         finish.assert_not_called()
         self.assertEqual(0, self.db.select("promotion_target")[0]["monitor_eligible"])
 
+    def _log_window(self, uid, status, *, owner=None, account_uid="account-a", day="2026-11-30"):
+        self.db.insert_or_update("operation_log_sync_window", {
+            "window_uid": uid, "owner_username": owner or self.owner, "account_uid": account_uid, "aavid": "2001",
+            "window_start": f"{day} 00:00:00", "window_end": f"{day} 23:59:59",
+            "request_kind": "verification", "status": status, "attempt_count": 1,
+            "last_error": "由于用户重新授权，当前refresh_token已失效", "completed_at": "2026-12-01 09:35:09",
+        }, unique_fields=["window_uid"])
+
+    def test_reauthorization_requeues_log_windows_failed_under_old_grant(self):
+        self._log_window("failed-under-old-grant", "failed")
+        self._log_window("already-done", "succeeded", day="2026-11-29")
+        self._log_window("other-owner", "failed", owner="owner-b")
+        result = collection.handle_authorization_change(self.identity, self.rotate(), db=self.db, notify_catalog=Mock())
+        self.assertEqual(1, result["log_windows_requeued"])
+        row = self.db.select_one("operation_log_sync_window", where={"window_uid": "failed-under-old-grant"})
+        self.assertEqual(("queued", 0, ""), (row["status"], row["attempt_count"], row["last_error"]))
+        self.assertEqual("succeeded", self.db.select_one("operation_log_sync_window", where={"window_uid": "already-done"})["status"])
+        self.assertEqual("failed", self.db.select_one("operation_log_sync_window", where={"window_uid": "other-owner"})["status"])
+
+    def test_credential_edit_without_new_grant_keeps_failed_log_windows(self):
+        self._log_window("failed-under-old-grant", "failed")
+        result = collection.handle_authorization_change(self.identity, self.rotate(), event="credentials_saved",
+                                                        db=self.db, notify_catalog=Mock())
+        self.assertEqual(0, result["log_windows_requeued"])
+        row = self.db.select_one("operation_log_sync_window", where={"window_uid": "failed-under-old-grant"})
+        self.assertEqual("failed", row["status"])
+
+    def _catalog_service(self, accounts, chain_complete):
+        # Production rows always carry the canonical uid that the catalog
+        # rewrites through ensure_qianchuan_account.
+        from services.qianchuan_accounts import make_account_uid
+        self.account_uid = make_account_uid("2001", self.owner)
+        for table in ("qianchuan_account", "promotion_target"):
+            self.db.update(table, {"account_uid": self.account_uid}, where={"account_uid": "account-a"})
+        service = Mock()
+        service.list_business_accounts.return_value = (accounts, {
+            "complete": chain_complete,
+            "subjects": [{"subject_id": "9001", "shop_id": "9001", "type": "shop", "resolved": 0,
+                          "error": "unrelated shop subject failed"}],
+        })
+        classes = {key: {"complete": True, "count": 1 if key == "global_product" else 0}
+                   for key in ("chengfang_live", "chengfang_product", "global_live", "global_product")}
+        service.list_all_plans.return_value = ([{
+            "aavid": "2001", "ad_id": "3001", "plan_name": "plan-a", "promotion_scene": "product",
+            "plan_system": "global", "platform_status": "active",
+        }], {"complete": True, "classes": classes})
+        return service
+
+    def test_unrelated_failed_grant_subject_does_not_leave_found_account_catalog_partial(self):
+        service = self._catalog_service([{"advertiser_id": "2001", "advertiser_name": "account-a"}], False)
+        with patch.object(catalog, "get_official_api_service", return_value=service):
+            catalog.run_catalog_sync(db=self.db)
+        account = self.db.select_one("qianchuan_account", where={"account_uid": self.account_uid})
+        self.assertEqual("complete", account["catalog_status"])
+        self.assertEqual("", account["catalog_error"] or "")
+        self.assertEqual(1, account["directory_selected"])
+
+    def test_account_absent_from_incomplete_grant_chain_stays_partial(self):
+        service = self._catalog_service([{"advertiser_id": "2002", "advertiser_name": "other"}], False)
+        with patch.object(catalog, "get_official_api_service", return_value=service):
+            catalog.run_catalog_sync(db=self.db)
+        account = self.db.select_one("qianchuan_account", where={"account_uid": self.account_uid})
+        self.assertEqual("partial", account["catalog_status"])
+        self.assertIn("授权链", account["catalog_error"])
+        self.assertEqual(1, account["directory_selected"])
+        service.list_all_plans.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -340,6 +340,19 @@ def handle_change(api, previous, current, *, event, db=None, notify_catalog=None
                     "WHERE owner_username=? AND status='leased'", (now, now, owner), connection=conn)
                 store.execute("UPDATE collection_job SET due_at=?,last_error='' WHERE owner_username=? "
                     "AND status IN ('queued','retry')", (now, owner), connection=conn)
+                log_windows_requeued = 0
+                if event == "authorization_completed":
+                    # A log window that failed under the old grant (revoked
+                    # refresh_token, missing permission) is terminal for the
+                    # scheduler and would keep asking for a manual resync after
+                    # the user has already repaired access. Give each such gap
+                    # one fresh read under the new grant; real failures recur.
+                    log_windows_requeued = int(store.execute(
+                        "UPDATE operation_log_sync_window SET status='queued',next_attempt_at=?,attempt_count=0,"
+                        "lease_owner=NULL,lease_expires_at=NULL,fencing_token=fencing_token+1,last_error='',"
+                        "updated_at=? WHERE owner_username=? AND status='failed' AND account_uid IN "
+                        "(SELECT account_uid FROM qianchuan_account WHERE owner_username=? AND directory_selected=1)",
+                        (now, now, owner, owner), connection=conn) or 0)
                 account_count = store.execute("SELECT COUNT(*) AS n FROM qianchuan_account "
                     "WHERE owner_username=? AND directory_selected=1", (owner,), fetch=True, connection=conn)[0]["n"]
             with api._ACTIVE_LOCK:
@@ -359,4 +372,4 @@ def handle_change(api, previous, current, *, event, db=None, notify_catalog=None
         queued = True
     return {"status": "revalidation_queued", "cancelled_batches": len(affected),
             "auth_backoffs_cleared": cleared, "targets_revalidating": len(targets), "catalog_queued": queued,
-            **detached_counts}
+            "log_windows_requeued": log_windows_requeued, **detached_counts}

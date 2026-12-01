@@ -20,7 +20,7 @@ from services.official_api_operation_logs import (
     _worker_loop,
     sync_official_operation_logs,
 )
-from services.qianchuan_open_api.errors import ApiRateLimitError, ApiRequestError
+from services.qianchuan_open_api.errors import ApiRateLimitError, ApiRequestError, ApiTokenError
 from services.qianchuan_accounts import (
     ensure_qianchuan_account,
     get_qianchuan_account,
@@ -349,6 +349,33 @@ class OfficialOperationLogWindowTests(unittest.TestCase):
         state = self.db.select_one("platform_log_sync_state", where={"aavid": "1001"})
         self.assertIn("请求过于频繁", state["last_error"])
         self.assertEqual(before["next_attempt_at"], state["next_retry_at"])
+
+    def _token_failure(self, generations):
+        self._add_target()
+        account = get_qianchuan_account("1001", db=self.db)
+        start, end = datetime(2026, 11, 30), datetime(2026, 11, 30, 23, 59, 59)
+        _enqueue_range(account, start, end, request_kind="verification", db=self.db)
+        task = _claim_window(self.db, "worker-token")
+        service = MagicMock()
+        service.list_operation_logs.side_effect = ApiTokenError("由于用户重新授权，当前refresh_token已失效")
+        with patch("services.official_api_operation_logs.get_official_api_service", return_value=service), patch(
+            "services.official_api_operation_logs._current_auth_generation", side_effect=generations
+        ):
+            _process_window(self.db, task)
+        return self.db.select_one("operation_log_sync_window", where={"id": task["id"]})
+
+    def test_token_failure_during_reauthorization_retries_under_new_grant(self):
+        row = self._token_failure(["grant-old", "grant-new"])
+        self.assertEqual("backoff", row["status"])
+        self.assertIn("refresh_token", row["last_error"])
+        retry_at = datetime.strptime(row["next_attempt_at"], "%Y-%m-%d %H:%M:%S")
+        self.assertLessEqual(retry_at, datetime.now() + timedelta(seconds=31))
+
+    def test_token_failure_under_same_grant_stays_terminal(self):
+        self.assertEqual("failed", self._token_failure(["grant-old", "grant-old"])["status"])
+
+    def test_token_failure_with_unreadable_grant_stays_terminal(self):
+        self.assertEqual("failed", self._token_failure(["", ""])["status"])
 
     def test_incomplete_pages_fail_after_three_attempts_until_manual_retry(self):
         self._add_target()
