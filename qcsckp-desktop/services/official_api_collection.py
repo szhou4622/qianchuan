@@ -1765,7 +1765,11 @@ def collect_target(
     }
     from services.material_metric_contract import evidence as material_metric_evidence
     core_capability_updates["material_metric_evidence"] = material_metric_evidence(
-        materials, snapshots, requested_fields=supported_material_metrics, report_units=units,
+        materials, snapshots,
+        # A Chengfang-period read requests fewer fields; the dashboard must not
+        # display zeros for traffic metrics that were never read.
+        requested_fields=metric_scope.get("core_metric_fields") or supported_material_metrics,
+        report_units=metric_scope.get("period_units") or units,
         observed_at=material_observed_at, stat_date=start_date,
         source=material_source, scope=metric_scope,
     )

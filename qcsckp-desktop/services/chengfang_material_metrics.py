@@ -17,6 +17,11 @@ SOURCE = "chengfang_anchor_material_report"
 CONTRACT = "chengfang_anchor_pc_overall_v1"
 DATA_PERIOD = "ALL_DATA"
 PERIOD_ATTRIBUTION = "unique_contributing_plan_in_period"
+# Chengfang-period data: only the time this anchor delivered through Chengfang.
+CHENGFANG_PERIOD = "OVER_ALL_DATA"
+CHENGFANG_PERIOD_ATTRIBUTION = "unique_plan_in_chengfang_period"
+DATA_PERIODS = frozenset({DATA_PERIOD, CHENGFANG_PERIOD})
+SCOPE_LABELS = {DATA_PERIOD: "乘方：对应抖音号素材整体数据", CHENGFANG_PERIOD: "乘方：对应抖音号素材乘方期间数据"}
 _UNIT_FACTORS = {"0": Decimal(1), "1": Decimal("0.00001"), "2": Decimal("0.01"),
                  "3": Decimal(1), "4": Decimal(1), "10": Decimal("0.01")}
 
@@ -114,19 +119,27 @@ def report_metric_value(block: Any, unit: Any = None) -> float | None:
 
 
 def has_unique_attribution(scope: Mapping[str, Any]) -> bool:
-    if scope.get("attribution") == "unique_plan_in_complete_catalog":
+    """Each attribution proof is valid only for the period it was made for."""
+    attribution, period = scope.get("attribution"), scope.get("data_period")
+    if period == CHENGFANG_PERIOD:
+        return attribution == CHENGFANG_PERIOD_ATTRIBUTION
+    if period != DATA_PERIOD:
+        return False
+    if attribution == "unique_plan_in_complete_catalog":
         return True
     paused = scope.get("paused_global_plan_count")
-    return (scope.get("attribution") == PERIOD_ATTRIBUTION and scope.get("global_inactivity_period") == "UNI_DATA"
+    return (attribution == PERIOD_ATTRIBUTION and scope.get("global_inactivity_period") == "UNI_DATA"
             and type(paused) is int and paused > 0)
 
 
 def merge_chengfang_material_metrics(materials, report_rows, *, scope, units=None):
     """Intersect membership; an absent report row must never reuse native zero."""
     if (not isinstance(scope, Mapping) or not has_unique_attribution(scope)
-            or scope.get("metric_scope") != "chengfang_anchor_material"
-            or scope.get("data_period") != DATA_PERIOD):
+            or scope.get("metric_scope") != "chengfang_anchor_material"):
         _fail("乘方素材指标缺少完整的唯一计划归属证据")
+    if scope.get("data_period") == CHENGFANG_PERIOD and isinstance(scope.get("period_units"), Mapping):
+        # Units come from the same period's report config as the values.
+        units = scope["period_units"]
     reports = {}
     for row in report_rows:
         mid = _one_id([row], ("material_id",), "素材ID")

@@ -3,8 +3,8 @@ from copy import deepcopy
 import unittest
 
 from services.chengfang_material_metrics import (
-    DATA_PERIOD, chengfang_live_context, merge_chengfang_material_metrics,
-    report_metric_value,
+    CHENGFANG_PERIOD, CHENGFANG_PERIOD_ATTRIBUTION, DATA_PERIOD, chengfang_live_context, has_unique_attribution,
+    merge_chengfang_material_metrics, report_metric_value,
 )
 from services.qianchuan_open_api.client import ApiResponse, QianchuanOpenApiClient
 from services.qianchuan_open_api.errors import ApiRequestError, ApiTokenError, PaginationIntegrityError
@@ -50,6 +50,8 @@ class ReadClient:
         self.global_period_rows = []
         self.global_period_fields = set(GLOBAL_PERIOD_FIELDS)
         self.global_period_error = None
+        # The Chengfang period exposes business metrics, not traffic metrics.
+        self.chengfang_period_fields = set(CORE_FIELDS)
         self.optional_error = None
         self.core_error = None
         self.optional_report = None
@@ -61,6 +63,10 @@ class ReadClient:
                 return ApiResponse({"custom_config_datas": [{"data_topic": query["data_topics"][0],
                     "metrics": [{"field": field, "unit": 3} for field in self.global_period_fields]}]},
                     {}, "global-period-config")
+            if query.get("data_period") == "OVER_ALL_DATA":
+                return ApiResponse({"custom_config_datas": [{"data_topic": query["data_topics"][0],
+                    "metrics": [{"field": field, "unit": 3} for field in self.chengfang_period_fields]}]},
+                    {}, "chengfang-period-config")
             return ApiResponse({'custom_config_datas':[{'data_topic':'OVERALL_ROI_LIVE_MATERIAL_VIDEO','metrics':[{'field':'stat_cost_for_roi2','unit':3}]}]}, {}, 'config-request')
         value = self.detail if query["ad_id"] == "2001" else self.peer_details.get(query["ad_id"])
         if value is None:
@@ -83,6 +89,8 @@ class ReadClient:
                 if self.global_period_error:
                     raise self.global_period_error
                 return deepcopy(self.global_period_rows), ["global-period-request"]
+            if query.get("data_period") == "OVER_ALL_DATA":
+                return deepcopy(self.report), ["chengfang-period-request"]
             optional = set(query.get("metrics") or ()) <= CHENGFANG_OPTIONAL_TRAFFIC_METRICS
             error = self.optional_error if optional else self.core_error
             if error:
@@ -344,11 +352,65 @@ class ChengfangMetricTests(unittest.TestCase):
                 with self.assertRaises(type(error)):
                     self.strict_read(client, metrics=["stat_cost_for_roi2", "live_show_count_for_roi2_v2"])
 
-    def test_global_peer_with_same_anchor_blocks_whole_period_attribution(self):
-        client=ReadClient()
-        client.global_plans=[plan('2003','8001',adlab_scene='UNI_PROJECT')]
-        with self.assertRaisesRegex(ApiRequestError,'其他全域计划'):
+    def report_periods(self, client):
+        return [q["data_period"] for ep, q, _ in client.calls if ep == QianchuanOfficialApiService.REPORT_DATA]
+
+    def assert_chengfang_period(self, client, scope, reason=""):
+        self.assertEqual(CHENGFANG_PERIOD, scope["data_period"])
+        self.assertEqual(CHENGFANG_PERIOD_ATTRIBUTION, scope["attribution"])
+        self.assertTrue(has_unique_attribution(scope))
+        self.assertEqual("OVER_ALL_DATA", self.report_periods(client)[-1])
+        self.assertIn("chengfang-period-config", scope["proof_request_ids"])
+        self.assertEqual(["chengfang-period-request"], scope["core_metric_request_ids"])
+        if reason:
+            self.assertIn(reason, scope["chengfang_period_reason"])
+
+    def test_global_peer_with_same_anchor_uses_chengfang_period_instead_of_blocking(self):
+        client = ReadClient()
+        client.global_plans = [plan("2003", "8001", adlab_scene="UNI_PROJECT")]
+        rows, _, scope = self.strict_read(client)
+        self.assert_chengfang_period(client, scope, "全域计划报表缺少可核验")
+        self.assertEqual(["OVER_ALL_DATA"], self.report_periods(client))
+        self.assertEqual("12.50", rows[0]["stats_info"]["stat_cost_for_roi2"])
+
+    def test_same_day_global_then_chengfang_keeps_business_metrics_without_traffic(self):
+        client = self.paused_global("DISABLE")
+        client.global_stats["2003"].update(stat_cost="1880.50", total_pay_order_count_for_roi2=12)
+        metrics = ["stat_cost_for_roi2", "total_prepay_and_pay_order_roi2", "live_show_count_for_roi2_v2"]
+        rows, _, scope = self.strict_read(client, metrics=metrics)
+        self.assert_chengfang_period(client, scope, "stat_cost")
+        period_query = [q for ep, q, _ in client.calls if ep == QianchuanOfficialApiService.REPORT_DATA][-1]
+        self.assertEqual(["stat_cost_for_roi2", "total_prepay_and_pay_order_roi2"], period_query["metrics"])
+        self.assertEqual(["live_show_count_for_roi2_v2"], scope["unavailable_metric_fields"])
+        self.assertEqual(["stat_cost_for_roi2", "total_prepay_and_pay_order_roi2"], scope["core_metric_fields"])
+        self.assertEqual({"roi2_material_type_v3": ["3"], "anchor_id": ["8001"], "ecp_app_id": ["1"]},
+                         {row["field"]: row["values"] for row in period_query["filters"]})
+        materials = merge_chengfang_material_metrics([{"material_id": "3001"}], rows, scope=scope)
+        self.assertEqual(12.5, materials[0]["stats_info"]["stat_cost_for_roi2"])
+        self.assertNotIn("live_show_count_for_roi2_v2", materials[0]["stats_info"])
+
+    def test_chengfang_period_without_requested_metrics_keeps_previous_data(self):
+        client = self.paused_global("DELIVERY_OK")
+        client.chengfang_period_fields = {"some_other_metric"}
+        with self.assertRaises(ApiRequestError) as error:
             self.strict_read(client)
+        self.assertEqual("client_metric_scope", error.exception.code)
+        self.assertEqual([], self.report_periods(client))
+
+    def test_period_and_attribution_must_match(self):
+        base = {"metric_scope": "chengfang_anchor_material"}
+        self.assertTrue(has_unique_attribution({**base, "data_period": "ALL_DATA",
+                                                "attribution": "unique_plan_in_complete_catalog"}))
+        self.assertTrue(has_unique_attribution({**base, "data_period": CHENGFANG_PERIOD,
+                                                "attribution": CHENGFANG_PERIOD_ATTRIBUTION}))
+        for period, attribution in ((CHENGFANG_PERIOD, "unique_plan_in_complete_catalog"),
+                                    ("ALL_DATA", CHENGFANG_PERIOD_ATTRIBUTION),
+                                    ("UNI_DATA", CHENGFANG_PERIOD_ATTRIBUTION)):
+            with self.subTest(period=period, attribution=attribution):
+                scope = {**base, "data_period": period, "attribution": attribution}
+                self.assertFalse(has_unique_attribution(scope))
+                with self.assertRaises(ApiRequestError):
+                    merge_chengfang_material_metrics([{"material_id": "3001"}], [], scope=scope)
 
     def paused_global(self, state="SYSTEM_DISABLE"):
         client = ReadClient()
@@ -384,17 +446,17 @@ class ChengfangMetricTests(unittest.TestCase):
                         self.assertEqual(probe["start_time"], query["start_time"])
                         self.assertEqual(probe["end_time"], query["end_time"])
 
-    def test_active_or_unproven_global_catalog_metrics_still_block(self):
+    def test_active_or_unproven_global_catalog_metrics_use_chengfang_period(self):
         for state, changes in (("DELIVERY_OK", {}), ("CREATE", {}), ("SYSTEM_DISABLE", {"stat_cost": "0.01"}),
                                ("DISABLE", {"total_pay_order_count_for_roi2": 1}), ("DISABLE", {"stat_cost": None}),
                                ("SYSTEM_DISABLE", {"total_pay_order_gmv_for_roi2": "NaN"})):
             with self.subTest(state=state, changes=changes):
                 client = self.paused_global(state)
                 client.global_stats["2003"].update(changes)
-                with self.assertRaises(ApiRequestError) as error:
-                    self.strict_read(client)
-                self.assertEqual("client_metric_scope", error.exception.code)
-                self.assertFalse(any(ep == QianchuanOfficialApiService.REPORT_DATA for ep, _, _ in client.calls))
+                _, _, scope = self.strict_read(client)
+                self.assert_chengfang_period(client, scope)
+                # The whole-day report is never read once a global plan is unproven.
+                self.assertEqual(["OVER_ALL_DATA"], self.report_periods(client))
 
     def test_global_period_checks_traffic_and_summary_before_returning_combined_metrics(self):
         for field, value, is_summary in (("live_show_count_for_roi2_v2", 1, False),
@@ -408,10 +470,9 @@ class ChengfangMetricTests(unittest.TestCase):
                 metrics[field] = {"Value": value, "ValueStr": "0.00"}
                 material_id = {"Value": -2, "ValueStr": "-"} if is_summary else {"Value": 3001}
                 client.global_period_rows = [{"dimensions": {"material_id": material_id}, "metrics": metrics}]
-                with self.assertRaises(ApiRequestError) as error:
-                    self.strict_read(client)
-                self.assertEqual("client_metric_scope", error.exception.code)
-                self.assertTrue(any(q.get("data_period") == "UNI_DATA" for _, q, _ in client.calls))
+                _, _, scope = self.strict_read(client)
+                self.assert_chengfang_period(client, scope, "全域期间素材报表")
+                self.assertEqual(["ALL_DATA", "UNI_DATA", "OVER_ALL_DATA"], self.report_periods(client))
 
     def test_global_period_accepts_explicit_zero_and_rejects_unavailable_evidence(self):
         client = self.paused_global()
@@ -419,9 +480,7 @@ class ChengfangMetricTests(unittest.TestCase):
             "metrics": {key: {"Value": "0.00"} for key in GLOBAL_PERIOD_FIELDS}}]
         self.assertEqual(1, len(self.strict_read(client)[0]))
         client.global_period_fields.remove("live_show_count_for_roi2_v2")
-        with self.assertRaises(ApiRequestError) as error:
-            self.strict_read(client)
-        self.assertEqual("client_metric_scope", error.exception.code)
+        self.assertEqual(CHENGFANG_PERIOD, self.strict_read(client)[2]["data_period"])
         client.global_period_fields = set(GLOBAL_PERIOD_FIELDS)
         client.global_period_error = PaginationIntegrityError("incomplete global period")
         with self.assertRaises(PaginationIntegrityError):
@@ -439,9 +498,7 @@ class ChengfangMetricTests(unittest.TestCase):
         self.assertFalse(any(q.get("ad_id") == "2003" for ep, q, _ in client.calls
                              if ep == QianchuanOfficialApiService.PLAN_DETAIL))
         client.global_rooms["2003"].append({"anchor_id": "8002"})
-        with self.assertRaises(ApiRequestError) as error:
-            self.strict_read(client)
-        self.assertEqual("client_metric_scope", error.exception.code)
+        self.assertEqual(CHENGFANG_PERIOD, self.strict_read(client)[2]["data_period"])
 
     def test_missing_global_anchor_detail_must_match_list_plan_and_keep_list_stats(self):
         client = self.paused_global()
@@ -450,12 +507,9 @@ class ChengfangMetricTests(unittest.TestCase):
         del peer["aweme_id"]
         self.assertEqual(1, len(self.strict_read(client)[0]))
         client.peer_details["2003"]["status"] = "DELIVERY_OK"
-        with self.assertRaises(ApiRequestError):
-            self.strict_read(client)
+        self.assertEqual(CHENGFANG_PERIOD, self.strict_read(client)[2]["data_period"])
         client.peer_details["2003"].update(ad_id="9000", aweme_id="9001")
-        with self.assertRaises(ApiRequestError) as error:
-            self.strict_read(client)
-        self.assertEqual("client_metric_scope", error.exception.code)
+        self.assertEqual(CHENGFANG_PERIOD, self.strict_read(client)[2]["data_period"])
 
     def test_config_and_report_periods_are_identical(self):
         client=ReadClient()

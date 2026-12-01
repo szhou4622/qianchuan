@@ -61,6 +61,10 @@ CHENGFANG_OPTIONAL_TRAFFIC_METRICS = frozenset({
     "live_cvr_rate_for_roi2_v2", "live_convert_rate_for_roi2_v2",
 })
 
+# Data-derived attribution failures. Anything else (quota, network, paging)
+# is transient and must not change the chosen metric period.
+_SCOPE_PROOF_CODES = frozenset({"client_metric_scope", "client_metric_scope_missing"})
+
 # The plan list and the material report use different official field names.
 GLOBAL_PLAN_ACTIVITY_FIELDS = ("stat_cost", "total_pay_order_count_for_roi2", "total_pay_order_gmv_for_roi2")
 GLOBAL_VIDEO_ACTIVITY_FIELDS = (
@@ -1069,13 +1073,7 @@ class QianchuanOfficialApiService:
         _, config = self.get_report_config(
             advertiser_id, plan_system="chengfang", promotion_scene="live", data_period="UNI_DATA",
         )
-        topic = self.REPORT_MATERIAL_TOPICS[("chengfang", "live")]
-        config_data = config.data if isinstance(config.data, Mapping) else {}
-        topic_config = next((item for item in config_data.get("custom_config_datas") or []
-                             if isinstance(item, Mapping) and item.get("data_topic") == topic), {})
-        metrics = topic_config.get("metrics")
-        fields = {item["field"] for item in metrics if isinstance(item, Mapping)
-                  and isinstance(item.get("field"), str)} if isinstance(metrics, list) else set()
+        fields = self._report_config_fields(config, ("chengfang", "live"))
         if not fields.issuperset(GLOBAL_VIDEO_ACTIVITY_FIELDS):
             raise ApiRequestError("千川未提供核验全域期间所需的素材指标，整体素材数据无法唯一归属乘方",
                                   code="client_metric_scope", request_id=config.request_id)
@@ -1097,7 +1095,9 @@ class QianchuanOfficialApiService:
         fresh GET. The complete catalog includes paused and waiting-live peers.
         Any peer whose anchor cannot be established prevents attribution.
         """
-        from services.chengfang_material_metrics import DATA_PERIOD, PERIOD_ATTRIBUTION, chengfang_live_context
+        from services.chengfang_material_metrics import (
+            CHENGFANG_PERIOD, CHENGFANG_PERIOD_ATTRIBUTION, DATA_PERIOD, PERIOD_ATTRIBUTION, chengfang_live_context,
+        )
 
         requested_metrics = tuple(dict.fromkeys(str(field) for field in metrics if str(field)))
         if not requested_metrics:
@@ -1149,10 +1149,17 @@ class QianchuanOfficialApiService:
                     raise ApiRequestError("同一抖音号存在多个乘方直播计划，素材报表不能唯一归属当前计划", code="client_metric_scope")
         if not found_target:
             raise ApiRequestError("完整乘方计划目录未包含当前计划", code="client_metric_scope")
-        # A paused record may remain in the catalog after switching systems.
-        # Its current state cannot rule out earlier activity inside this window.
-        from services.chengfang_material_metrics import _blocks, _one_id
+        # ALL_DATA is the anchor's whole day, so a same-anchor global plan that
+        # delivered in the window would leak into it. Global and Chengfang never
+        # deliver at the same time, so the Chengfang-period data (OVER_ALL_DATA)
+        # still belongs to this plan alone, e.g. global in the morning and
+        # Chengfang in the afternoon. ALL_DATA is kept only while every
+        # same-anchor global plan is proven inactive, because the Chengfang
+        # period does not expose the traffic metrics. Transient read errors are
+        # raised, never mapped to a period switch, so one failed request cannot
+        # flip the metric contract back and forth.
         paused_global_ids = set()
+        global_reasons: list[str] = []
         for bid_type in bid_types:
             global_plans, global_requests = self.list_plans(
                 aid, marketing_goal="LIVE_PROM_GOODS", adlab_scene="UNI_PROJECT",
@@ -1161,60 +1168,110 @@ class QianchuanOfficialApiService:
             request_ids.extend(global_requests)
             for peer in global_plans:
                 peer_id = require_digit_id(peer.get("ad_id"), "ad_id")
-                detail_status = ""
                 try:
-                    anchor = _one_id(_blocks(peer), ("anchor_id", "aweme_id", "aweme_uid"), "抖音号ID")
+                    if self._same_anchor_global_peer_is_inactive(aid, pid, peer, context, request_ids):
+                        paused_global_ids.add(peer_id)
                 except ApiRequestError as exc:
-                    if exc.code != "client_metric_scope_missing":
+                    if exc.code not in _SCOPE_PROOF_CODES:
                         raise
-                    peer_detail, peer_response = self.get_plan_detail(aid, peer_id)
-                    request_ids.append(str(peer_response.request_id or ""))
-                    detail_status = peer_detail["platform_status"]
-                    blocks = _blocks(peer_detail)
-                    if (_one_id(blocks, ("ad_id", "adId"), "主计划ID") != peer_id
-                            or _one_id(blocks, ("advertiser_id", "aavid", "aadvid"), "千川账户") != aid):
-                        raise ApiRequestError("全域计划详情与目录归属不一致", code="client_metric_scope")
-                    anchor = _one_id(blocks, ("anchor_id", "aweme_id", "aweme_uid"), "抖音号ID")
-                if anchor == context["anchor_id"] and peer_id != pid:
-                    raw = peer["raw"]
-                    ad_info = raw["ad_info"] if isinstance(raw.get("ad_info"), Mapping) else raw
-                    if ad_info.get("status") not in {"DISABLE", "SYSTEM_DISABLE"} or detail_status in {"active", "waiting_live"}:
-                        raise ApiRequestError("同一抖音号存在其他全域计划，未确认暂停，整体素材数据无法唯一归属",
-                                              code="client_metric_scope")
-                    _require_zero_global_activity(raw.get("stats_info"), GLOBAL_PLAN_ACTIVITY_FIELDS, "全域计划报表")
-                    paused_global_ids.add(peer_id)
+                    global_reasons.append(str(exc))
         proof_requests = list(request_ids)
-        rows, report_requests = self.list_material_report(
-            aid, plan_system="chengfang", promotion_scene="live", start_date=start_date,
-            end_date=end_date, metrics=requested_metrics, filter_context=context, data_period=DATA_PERIOD)
+        period, report_metrics, period_units = DATA_PERIOD, requested_metrics, None
+        if not global_reasons:
+            rows, report_requests = self.list_material_report(
+                aid, plan_system="chengfang", promotion_scene="live", start_date=start_date,
+                end_date=end_date, metrics=requested_metrics, filter_context=context, data_period=DATA_PERIOD)
+            if paused_global_ids:
+                try:
+                    # Read UNI_DATA last to check for activity reported during the ALL_DATA read.
+                    global_proof = self._verify_inactive_global_period(
+                        aid, context, start_date=start_date, end_date=end_date)
+                except ApiRequestError as exc:
+                    if exc.code not in _SCOPE_PROOF_CODES:
+                        raise
+                    global_reasons.append(str(exc))
+                else:
+                    proof_requests.extend(global_proof)
+                    request_ids.extend(global_proof)
+        if global_reasons:
+            period = CHENGFANG_PERIOD
+            period_units, period_config = self.get_report_config(
+                aid, plan_system="chengfang", promotion_scene="live", data_period=CHENGFANG_PERIOD)
+            proof_requests.append(str(period_config.request_id or ""))
+            request_ids.append(str(period_config.request_id or ""))
+            available = self._report_config_fields(period_config, ("chengfang", "live"))
+            report_metrics = tuple(field for field in requested_metrics if field in available)
+            if not report_metrics:
+                raise ApiRequestError("千川乘方期间报表未提供所需素材指标，本轮保留上次数据",
+                                      code="client_metric_scope", request_id=period_config.request_id)
+            rows, report_requests = self.list_material_report(
+                aid, plan_system="chengfang", promotion_scene="live", start_date=start_date,
+                end_date=end_date, metrics=report_metrics, filter_context=context, data_period=CHENGFANG_PERIOD)
         core_requests = list(report_requests)
-        # Config and data use the same ALL_DATA scope. A single combined read
+        # Config and data use the same period. A single combined read
         # preserves zero-cost materials that have impressions/clicks; splitting
         # and joining onto cost-only rows would silently lose those materials.
         for row in rows:
-            row["stats_info"] = {field: value for field, value in row["stats_info"].items() if field in requested_metrics}
+            row["stats_info"] = {field: value for field, value in row["stats_info"].items() if field in report_metrics}
             row["raw"] = {**row["raw"], "metrics": {
-                field: value for field, value in (row["raw"].get("metrics") or {}).items() if field in requested_metrics}}
+                field: value for field, value in (row["raw"].get("metrics") or {}).items() if field in report_metrics}}
         request_ids.extend(report_requests)
-        if paused_global_ids:
-            # Read UNI_DATA last to check for activity reported during the ALL_DATA read.
-            global_proof = self._verify_inactive_global_period(aid, context, start_date=start_date, end_date=end_date)
-            proof_requests.extend(global_proof)
-            request_ids.extend(global_proof)
         scope = {**context, "metric_scope": "chengfang_anchor_material",
                  "attribution": "unique_plan_in_complete_catalog", "observed_at": observed_at,
                  "catalog_start_time": catalog_start, "catalog_end_time": catalog_end,
                  "catalog_plan_count": len(proven_peers), "catalog_bid_types": list(bid_types),
                  "catalog_plan_systems": ["OVERALL_PROJECT", "UNI_PROJECT"],
                  "start_date": start_date, "end_date": end_date,
-                 "core_metric_fields": list(requested_metrics), "core_metric_request_ids": core_requests,
+                 "core_metric_fields": list(report_metrics), "core_metric_request_ids": core_requests,
                  "optional_metric_fields": [],
                  "optional_metric_errors": [], "optional_metric_request_ids": [],
                  "report_request_ids": list(report_requests), "proof_request_ids": proof_requests}
-        if paused_global_ids:
+        if period == CHENGFANG_PERIOD:
+            scope.update(data_period=CHENGFANG_PERIOD, attribution=CHENGFANG_PERIOD_ATTRIBUTION,
+                         period_units=dict(period_units or {}),
+                         unavailable_metric_fields=[field for field in requested_metrics if field not in report_metrics],
+                         chengfang_period_reason="；".join(dict.fromkeys(global_reasons))[:500])
+        elif paused_global_ids:
             scope.update(attribution=PERIOD_ATTRIBUTION, paused_global_plan_count=len(paused_global_ids),
                          global_inactivity_period="UNI_DATA")
         return rows, [value for value in request_ids if value], scope
+
+    def _same_anchor_global_peer_is_inactive(self, aid: str, pid: str, peer: Mapping[str, Any],
+                                             context: Mapping[str, str], request_ids: list[str]) -> bool:
+        """False for another anchor; True when proven idle; scope error otherwise."""
+        from services.chengfang_material_metrics import _blocks, _one_id
+        peer_id = require_digit_id(peer.get("ad_id"), "ad_id")
+        detail_status = ""
+        try:
+            anchor = _one_id(_blocks(peer), ("anchor_id", "aweme_id", "aweme_uid"), "抖音号ID")
+        except ApiRequestError as exc:
+            if exc.code != "client_metric_scope_missing":
+                raise
+            peer_detail, peer_response = self.get_plan_detail(aid, peer_id)
+            request_ids.append(str(peer_response.request_id or ""))
+            detail_status = peer_detail["platform_status"]
+            blocks = _blocks(peer_detail)
+            if (_one_id(blocks, ("ad_id", "adId"), "主计划ID") != peer_id
+                    or _one_id(blocks, ("advertiser_id", "aavid", "aadvid"), "千川账户") != aid):
+                raise ApiRequestError("全域计划详情与目录归属不一致", code="client_metric_scope")
+            anchor = _one_id(blocks, ("anchor_id", "aweme_id", "aweme_uid"), "抖音号ID")
+        if anchor != context["anchor_id"] or peer_id == pid:
+            return False
+        raw = peer["raw"]
+        ad_info = raw["ad_info"] if isinstance(raw.get("ad_info"), Mapping) else raw
+        if ad_info.get("status") not in {"DISABLE", "SYSTEM_DISABLE"} or detail_status in {"active", "waiting_live"}:
+            raise ApiRequestError("同一抖音号存在未暂停的全域计划", code="client_metric_scope")
+        _require_zero_global_activity(raw.get("stats_info"), GLOBAL_PLAN_ACTIVITY_FIELDS, "全域计划报表")
+        return True
+
+    def _report_config_fields(self, config: ApiResponse, plan_class: tuple[str, str]) -> set[str]:
+        topic = self.REPORT_MATERIAL_TOPICS[plan_class]
+        config_data = config.data if isinstance(config.data, Mapping) else {}
+        topic_config = next((item for item in config_data.get("custom_config_datas") or []
+                             if isinstance(item, Mapping) and item.get("data_topic") == topic), {})
+        metrics = topic_config.get("metrics")
+        return {item["field"] for item in metrics if isinstance(item, Mapping)
+                and isinstance(item.get("field"), str)} if isinstance(metrics, list) else set()
 
     def list_control_tasks(
         self,

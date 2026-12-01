@@ -127,6 +127,18 @@ class ChengfangSubmissionScopeTests(unittest.TestCase):
         self.assertTrue(result.success, result.detail)
         self.assertEqual(1, self.http.call_count)
 
+    def test_chengfang_period_evidence_is_accepted_only_while_period_is_unchanged(self):
+        scoped = {**self.scope, "data_period": "OVER_ALL_DATA", "attribution": "unique_plan_in_chengfang_period"}
+        self.capability["material_metric_scope"] = scoped
+        self.save_capability()
+        # The global plan stopped being provable between collection and send.
+        self.proof.return_value = ([], ["fresh-proof"], dict(self.scope))
+        self.assert_not_submitted(self.run_retarget())
+        self.proof.return_value = ([], ["fresh-proof"], scoped)
+        result = self.run_retarget()
+        self.assertTrue(result.success, result.detail)
+        self.assertEqual(1, self.http.call_count)
+
     def test_competing_same_anchor_plan_blocks_without_post(self):
         self.proof.side_effect = ApiRequestError("同一抖音号存在多个乘方直播计划", code="client_metric_scope")
         self.assert_not_submitted(self.run_retarget())
