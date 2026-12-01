@@ -17,6 +17,13 @@ CORE_FIELDS = (
     "total_prepay_and_pay_settle_roi2_1h", "total_refund_order_gmv_for_roi2_1h_rate", "total_pay_order_count_for_roi2",
 )
 
+GLOBAL_PLAN_ZEROS = {"stat_cost": 0, "total_pay_order_count_for_roi2": 0, "total_pay_order_gmv_for_roi2": "0.00"}
+GLOBAL_PERIOD_FIELDS = {
+    "stat_cost_for_roi2", "total_pay_order_count_for_roi2", "total_pay_order_gmv_include_coupon_for_roi2",
+    "total_order_settle_count_for_roi2_1h", "total_order_settle_amount_for_roi2_1h",
+    "live_show_count_for_roi2_v2", "live_watch_count_for_roi2_v2",
+}
+
 
 def plan(pid="2001", anchor="8001", *, state="DISABLE", **extra):
     return {"ad_id": pid, "aweme_id": anchor, "marketing_goal": "LIVE_PROM_GOODS",
@@ -38,6 +45,11 @@ class ReadClient:
         self.bid_catalogs = {}
         self.peer_details = {}
         self.global_plans = []
+        self.global_stats = {}
+        self.global_rooms = {}
+        self.global_period_rows = []
+        self.global_period_fields = set(GLOBAL_PERIOD_FIELDS)
+        self.global_period_error = None
         self.optional_error = None
         self.core_error = None
         self.optional_report = None
@@ -45,6 +57,10 @@ class ReadClient:
     def get(self, endpoint, query, **kwargs):
         self.calls.append((endpoint, deepcopy(query), kwargs))
         if endpoint == QianchuanOfficialApiService.REPORT_CONFIG:
+            if query.get("data_period") == "UNI_DATA":
+                return ApiResponse({"custom_config_datas": [{"data_topic": query["data_topics"][0],
+                    "metrics": [{"field": field, "unit": 3} for field in self.global_period_fields]}]},
+                    {}, "global-period-config")
             return ApiResponse({'custom_config_datas':[{'data_topic':'OVERALL_ROI_LIVE_MATERIAL_VIDEO','metrics':[{'field':'stat_cost_for_roi2','unit':3}]}]}, {}, 'config-request')
         value = self.detail if query["ad_id"] == "2001" else self.peer_details.get(query["ad_id"])
         if value is None:
@@ -57,10 +73,16 @@ class ReadClient:
             if self.catalog_error:
                 raise self.catalog_error
             if query.get("adlab_scene") == "UNI_PROJECT":
-                return [{"ad_info":deepcopy(p)} for p in self.global_plans], ["global-catalog-request"]
+                return [{"ad_info": deepcopy(p), "stats_info": deepcopy(self.global_stats.get(p["ad_id"], {})),
+                         "room_info": deepcopy(self.global_rooms.get(p["ad_id"], []))}
+                        for p in self.global_plans], ["global-catalog-request"]
             plans = self.bid_catalogs.get(query.get("filtering", {}).get("smart_bid_type"), self.plans)
             return [{"ad_info": deepcopy(p)} for p in plans], ["catalog-request"]
         if endpoint == QianchuanOfficialApiService.REPORT_DATA:
+            if query.get("data_period") == "UNI_DATA":
+                if self.global_period_error:
+                    raise self.global_period_error
+                return deepcopy(self.global_period_rows), ["global-period-request"]
             optional = set(query.get("metrics") or ()) <= CHENGFANG_OPTIONAL_TRAFFIC_METRICS
             error = self.optional_error if optional else self.core_error
             if error:
@@ -327,6 +349,113 @@ class ChengfangMetricTests(unittest.TestCase):
         client.global_plans=[plan('2003','8001',adlab_scene='UNI_PROJECT')]
         with self.assertRaisesRegex(ApiRequestError,'其他全域计划'):
             self.strict_read(client)
+
+    def paused_global(self, state="SYSTEM_DISABLE"):
+        client = ReadClient()
+        client.global_plans = [plan("2003", state=state, adlab_scene="UNI_PROJECT")]
+        client.global_stats["2003"] = dict(GLOBAL_PLAN_ZEROS)
+        return client
+
+    def test_inactive_global_peer_allows_current_chengfang_rows_and_records_window(self):
+        for state in ("SYSTEM_DISABLE", "DISABLE"):
+            with self.subTest(state=state):
+                client = self.paused_global(state)
+                client.global_plans.append(plan("2004", state=state, adlab_scene="UNI_PROJECT"))
+                client.global_stats["2004"] = dict(GLOBAL_PLAN_ZEROS)
+                rows, ids, scope = self.strict_read(client)
+                self.assertEqual("12.50", rows[0]["stats_info"]["stat_cost_for_roi2"])
+                self.assertEqual("unique_contributing_plan_in_period", scope["attribution"])
+                materials = merge_chengfang_material_metrics([{"material_id": "3001"}], rows, scope=scope)
+                self.assertEqual(12.5, materials[0]["stats_info"]["stat_cost_for_roi2"])
+                self.assertEqual(2, scope["paused_global_plan_count"])
+                self.assertEqual("UNI_DATA", scope["global_inactivity_period"])
+                self.assertIn("global-period-request", scope["proof_request_ids"])
+                self.assertIn("global-period-config", ids)
+                reports = [(query, options) for ep, query, options in client.calls if ep == QianchuanOfficialApiService.REPORT_DATA]
+                self.assertEqual(["ALL_DATA", "UNI_DATA"], [q["data_period"] for q, _ in reports])
+                combined, (probe, options) = reports[0][0], reports[1]
+                for key in ("advertiser_id", "data_topic", "dimensions", "filters", "start_time", "end_time"):
+                    self.assertEqual(combined[key], probe[key])
+                self.assertTrue(options["verify_stability"])
+                self.assertEqual(GLOBAL_PERIOD_FIELDS, set(probe["metrics"]))
+                for endpoint, query, _ in client.calls:
+                    if endpoint == QianchuanOfficialApiService.PLAN_LIST and query["adlab_scene"] == "UNI_PROJECT":
+                        self.assertEqual(set(GLOBAL_PLAN_ZEROS), set(query["fields"]))
+                        self.assertEqual(probe["start_time"], query["start_time"])
+                        self.assertEqual(probe["end_time"], query["end_time"])
+
+    def test_active_or_unproven_global_catalog_metrics_still_block(self):
+        for state, changes in (("DELIVERY_OK", {}), ("CREATE", {}), ("SYSTEM_DISABLE", {"stat_cost": "0.01"}),
+                               ("DISABLE", {"total_pay_order_count_for_roi2": 1}), ("DISABLE", {"stat_cost": None}),
+                               ("SYSTEM_DISABLE", {"total_pay_order_gmv_for_roi2": "NaN"})):
+            with self.subTest(state=state, changes=changes):
+                client = self.paused_global(state)
+                client.global_stats["2003"].update(changes)
+                with self.assertRaises(ApiRequestError) as error:
+                    self.strict_read(client)
+                self.assertEqual("client_metric_scope", error.exception.code)
+                self.assertFalse(any(ep == QianchuanOfficialApiService.REPORT_DATA for ep, _, _ in client.calls))
+
+    def test_global_period_checks_traffic_and_summary_before_returning_combined_metrics(self):
+        for field, value, is_summary in (("live_show_count_for_roi2_v2", 1, False),
+                                         ("live_watch_count_for_roi2_v2", 1, True),
+                                         ("stat_cost_for_roi2", "0.000001", True),
+                                         ("total_order_settle_amount_for_roi2_1h", None, False),
+                                         ("total_pay_order_count_for_roi2", False, False)):
+            with self.subTest(field=field, value=value, summary=is_summary):
+                client = self.paused_global()
+                metrics = {key: {"Value": 0} for key in GLOBAL_PERIOD_FIELDS}
+                metrics[field] = {"Value": value, "ValueStr": "0.00"}
+                material_id = {"Value": -2, "ValueStr": "-"} if is_summary else {"Value": 3001}
+                client.global_period_rows = [{"dimensions": {"material_id": material_id}, "metrics": metrics}]
+                with self.assertRaises(ApiRequestError) as error:
+                    self.strict_read(client)
+                self.assertEqual("client_metric_scope", error.exception.code)
+                self.assertTrue(any(q.get("data_period") == "UNI_DATA" for _, q, _ in client.calls))
+
+    def test_global_period_accepts_explicit_zero_and_rejects_unavailable_evidence(self):
+        client = self.paused_global()
+        client.global_period_rows = [{"dimensions": {"material_id": {"Value": -2, "ValueStr": "-"}},
+            "metrics": {key: {"Value": "0.00"} for key in GLOBAL_PERIOD_FIELDS}}]
+        self.assertEqual(1, len(self.strict_read(client)[0]))
+        client.global_period_fields.remove("live_show_count_for_roi2_v2")
+        with self.assertRaises(ApiRequestError) as error:
+            self.strict_read(client)
+        self.assertEqual("client_metric_scope", error.exception.code)
+        client.global_period_fields = set(GLOBAL_PERIOD_FIELDS)
+        client.global_period_error = PaginationIntegrityError("incomplete global period")
+        with self.assertRaises(PaginationIntegrityError):
+            self.strict_read(client)
+
+    def test_catalog_room_array_scopes_global_peers_to_the_same_anchor(self):
+        client = self.paused_global()
+        del client.global_plans[0]["aweme_id"]
+        client.global_rooms["2003"] = [{"anchor_id": "8002"}]
+        _, _, scope = self.strict_read(client)
+        self.assertNotIn("global_inactivity_period", scope)
+        self.assertFalse(any(q.get("data_period") == "UNI_DATA" for _, q, _ in client.calls))
+        client.global_rooms["2003"] = [{"anchor_id": "8001"}]
+        self.assertEqual(1, self.strict_read(client)[2]["paused_global_plan_count"])
+        self.assertFalse(any(q.get("ad_id") == "2003" for ep, q, _ in client.calls
+                             if ep == QianchuanOfficialApiService.PLAN_DETAIL))
+        client.global_rooms["2003"].append({"anchor_id": "8002"})
+        with self.assertRaises(ApiRequestError) as error:
+            self.strict_read(client)
+        self.assertEqual("client_metric_scope", error.exception.code)
+
+    def test_missing_global_anchor_detail_must_match_list_plan_and_keep_list_stats(self):
+        client = self.paused_global()
+        peer = client.global_plans[0]
+        client.peer_details["2003"] = dict(peer)
+        del peer["aweme_id"]
+        self.assertEqual(1, len(self.strict_read(client)[0]))
+        client.peer_details["2003"]["status"] = "DELIVERY_OK"
+        with self.assertRaises(ApiRequestError):
+            self.strict_read(client)
+        client.peer_details["2003"].update(ad_id="9000", aweme_id="9001")
+        with self.assertRaises(ApiRequestError) as error:
+            self.strict_read(client)
+        self.assertEqual("client_metric_scope", error.exception.code)
 
     def test_config_and_report_periods_are_identical(self):
         client=ReadClient()

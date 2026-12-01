@@ -691,10 +691,10 @@ def _public_api_error(exc: BaseException) -> str:
 
 
 def _chengfang_scope_key(scope: Mapping[str, Any]) -> tuple[str, ...]:
-    from services.chengfang_material_metrics import DATA_PERIOD
+    from services.chengfang_material_metrics import DATA_PERIOD, has_unique_attribution
     if (not isinstance(scope, Mapping)
             or scope.get("metric_scope") != "chengfang_anchor_material"
-            or scope.get("attribution") != "unique_plan_in_complete_catalog"
+            or not has_unique_attribution(scope)
             or scope.get("data_period") != DATA_PERIOD
             or str(scope.get("ecp_app_id") or "") != "1"):
         raise _StopSubmissionBlocked("乘方素材指标缺少已验证的唯一计划归属")

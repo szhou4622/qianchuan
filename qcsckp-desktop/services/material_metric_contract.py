@@ -111,6 +111,7 @@ def evidence(materials, snapshots, *, requested_fields, report_units, observed_a
         "catalog_observed_at", "catalog_complete", "matching_plan_count",
         "report_observed_at", "report_complete", "ad_id_filtered",
         "catalog_start_time", "catalog_end_time", "catalog_plan_count", "start_date", "end_date",
+        "paused_global_plan_count", "global_inactivity_period",
     ) if key in scope and isinstance(scope[key], (str, int, float, bool, type(None)))}
     for key in ("catalog_bid_types", "proof_request_ids", "report_request_ids", "optional_metric_request_ids"):
         values = scope.get(key)

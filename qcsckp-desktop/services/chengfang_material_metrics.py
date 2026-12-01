@@ -16,6 +16,7 @@ from services.qianchuan_open_api.normalizers import normalize_plan_system, norma
 SOURCE = "chengfang_anchor_material_report"
 CONTRACT = "chengfang_anchor_pc_overall_v1"
 DATA_PERIOD = "ALL_DATA"
+PERIOD_ATTRIBUTION = "unique_contributing_plan_in_period"
 _UNIT_FACTORS = {"0": Decimal(1), "1": Decimal("0.00001"), "2": Decimal("0.01"),
                  "3": Decimal(1), "4": Decimal(1), "10": Decimal("0.01")}
 
@@ -30,8 +31,14 @@ def _blocks(plan: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     result = [plan, ad]
     for container in (raw, ad):
         for name in ("anchor_info", "aweme_info", "room_info", "delivery_setting"):
-            if isinstance(container.get(name), Mapping):
-                result.append(container[name])
+            block = container.get(name)
+            if isinstance(block, Mapping):
+                result.append(block)
+            elif name == "room_info" and container is raw and ad is not raw and isinstance(block, list):
+                for room in block:
+                    if not isinstance(room, Mapping) or room.get("anchor_id") in (None, ""):
+                        _fail("计划目录的直播间缺少抖音号ID", missing=True)
+                    result.append(room)
     return result
 
 
@@ -106,9 +113,17 @@ def report_metric_value(block: Any, unit: Any = None) -> float | None:
     return native_value(Decimal(str(value)) * factor)
 
 
+def has_unique_attribution(scope: Mapping[str, Any]) -> bool:
+    if scope.get("attribution") == "unique_plan_in_complete_catalog":
+        return True
+    paused = scope.get("paused_global_plan_count")
+    return (scope.get("attribution") == PERIOD_ATTRIBUTION and scope.get("global_inactivity_period") == "UNI_DATA"
+            and type(paused) is int and paused > 0)
+
+
 def merge_chengfang_material_metrics(materials, report_rows, *, scope, units=None):
     """Intersect membership; an absent report row must never reuse native zero."""
-    if (not isinstance(scope, Mapping) or scope.get("attribution") != "unique_plan_in_complete_catalog"
+    if (not isinstance(scope, Mapping) or not has_unique_attribution(scope)
             or scope.get("metric_scope") != "chengfang_anchor_material"
             or scope.get("data_period") != DATA_PERIOD):
         _fail("乘方素材指标缺少完整的唯一计划归属证据")

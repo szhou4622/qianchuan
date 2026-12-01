@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import threading
 import time
@@ -60,6 +60,30 @@ CHENGFANG_OPTIONAL_TRAFFIC_METRICS = frozenset({
     "live_show_count_for_roi2_v2", "live_watch_count_for_roi2_v2",
     "live_cvr_rate_for_roi2_v2", "live_convert_rate_for_roi2_v2",
 })
+
+# The plan list and the material report use different official field names.
+GLOBAL_PLAN_ACTIVITY_FIELDS = ("stat_cost", "total_pay_order_count_for_roi2", "total_pay_order_gmv_for_roi2")
+GLOBAL_VIDEO_ACTIVITY_FIELDS = (
+    "stat_cost_for_roi2", "total_pay_order_count_for_roi2", "total_pay_order_gmv_include_coupon_for_roi2",
+    "total_order_settle_count_for_roi2_1h", "total_order_settle_amount_for_roi2_1h",
+    "live_show_count_for_roi2_v2", "live_watch_count_for_roi2_v2",
+)
+
+
+def _require_zero_global_activity(metrics: Any, fields: Iterable[str], source: str) -> None:
+    for field in fields:
+        value = metrics.get(field) if isinstance(metrics, Mapping) else None
+        if isinstance(value, Mapping):
+            # A display value can round a positive amount to "0.00".
+            value = value.get("Value", value.get("value"))
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation:
+            number = None
+        if number is None or not number.is_finite() or number < 0:
+            raise ApiRequestError(f"同一抖音号存在其他全域计划，{source}缺少可核验的 {field}", code="client_metric_scope")
+        if not number.is_zero():
+            raise ApiRequestError(f"所选时段的{source}有 {field} 数据，整体素材数据无法唯一归属乘方", code="client_metric_scope")
 
 
 def material_report_filter_context(plan: Mapping[str, Any]) -> dict[str, str]:
@@ -802,6 +826,7 @@ class QianchuanOfficialApiService:
         *,
         plan_system: str,
         promotion_scene: str,
+        data_period: str = "ALL_DATA",
     ) -> tuple[dict[str, str], ApiResponse]:
         aid = require_digit_id(advertiser_id, "advertiser_id")
         system = str(plan_system or "").strip().lower()
@@ -812,7 +837,7 @@ class QianchuanOfficialApiService:
         response = self.client.get(
             self.REPORT_CONFIG,
             {"advertiser_id": aid, "data_topics": [topic],
-             **({"data_period": "ALL_DATA"} if system == "chengfang" else {})},
+             **({"data_period": data_period} if system == "chengfang" else {})},
             advertiser_id=aid,
         )
         units = build_metric_unit_map(response.data)
@@ -890,7 +915,7 @@ class QianchuanOfficialApiService:
                         and str(value) == "-2" for value in values)
                 and all(value == "-" for value in displays))
 
-    def list_material_report(
+    def _list_material_report_rows(
         self,
         advertiser_id: Any,
         *,
@@ -902,12 +927,7 @@ class QianchuanOfficialApiService:
         filter_context: Optional[Mapping[str, Any]] = None,
         data_period: str = "ALL_DATA",
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """Read authoritative material metrics for one account/topic/day.
-
-        Plan membership still comes from ``ad/material/get``. The report topic
-        aggregates by material and is intersected with each monitored plan by
-        the collector, matching the platform's own all-domain/Chengfang UI.
-        """
+        """Return the complete official rows, including the summary sentinel."""
         aid = require_digit_id(advertiser_id, "advertiser_id")
         system = str(plan_system or "").strip().lower()
         scene = str(promotion_scene or "").strip().lower()
@@ -919,8 +939,10 @@ class QianchuanOfficialApiService:
         if not metric_fields:
             raise ValueError("素材报表至少需要一个指标")
         filters: list[dict[str, Any]] = []
-        if data_period not in {"ALL_DATA", "OVER_ALL_DATA"}:
+        if data_period not in {"ALL_DATA", "OVER_ALL_DATA", "UNI_DATA"}:
             raise ValueError("素材报表统计范围无效")
+        if data_period == "UNI_DATA" and (system, scene) != ("chengfang", "live"):
+            raise ValueError("全域期间素材核验仅支持乘方推直播")
         if system == "chengfang":
             # Chengfang material topics require the explicit video material
             # type even though the topic name itself already says VIDEO.
@@ -970,7 +992,7 @@ class QianchuanOfficialApiService:
                 }
                 for field in required
             )
-        rows, request_ids = self.client.get_all_pages(
+        return self.client.get_all_pages(
             self.REPORT_DATA,
             {
                 "advertiser_id": aid,
@@ -992,6 +1014,18 @@ class QianchuanOfficialApiService:
                 for name in self.REPORT_MATERIAL_DIMENSIONS[(system, scene)]
             ], ensure_ascii=False, separators=(",", ":")),
             verify_stability=True,
+        )
+
+    def list_material_report(
+        self, advertiser_id: Any, *, plan_system: str, promotion_scene: str,
+        start_date: str, end_date: str, metrics: Iterable[str],
+        filter_context: Optional[Mapping[str, Any]] = None, data_period: str = "ALL_DATA",
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Read material-level metrics for intersection with the plan's membership."""
+        rows, request_ids = self._list_material_report_rows(
+            advertiser_id, plan_system=plan_system, promotion_scene=promotion_scene,
+            start_date=start_date, end_date=end_date, metrics=metrics,
+            filter_context=filter_context, data_period=data_period,
         )
         normalized: list[dict[str, Any]] = []
         seen_material_ids: set[str] = set()
@@ -1028,6 +1062,31 @@ class QianchuanOfficialApiService:
             )
         return normalized, request_ids
 
+    def _verify_inactive_global_period(
+        self, advertiser_id: str, context: Mapping[str, str], *, start_date: str, end_date: str,
+    ) -> list[str]:
+        """Check the same anchor/PC/video scope in the platform's global-only period."""
+        _, config = self.get_report_config(
+            advertiser_id, plan_system="chengfang", promotion_scene="live", data_period="UNI_DATA",
+        )
+        topic = self.REPORT_MATERIAL_TOPICS[("chengfang", "live")]
+        config_data = config.data if isinstance(config.data, Mapping) else {}
+        topic_config = next((item for item in config_data.get("custom_config_datas") or []
+                             if isinstance(item, Mapping) and item.get("data_topic") == topic), {})
+        metrics = topic_config.get("metrics")
+        fields = {item["field"] for item in metrics if isinstance(item, Mapping)
+                  and isinstance(item.get("field"), str)} if isinstance(metrics, list) else set()
+        if not fields.issuperset(GLOBAL_VIDEO_ACTIVITY_FIELDS):
+            raise ApiRequestError("千川未提供核验全域期间所需的素材指标，整体素材数据无法唯一归属乘方",
+                                  code="client_metric_scope", request_id=config.request_id)
+        rows, request_ids = self._list_material_report_rows(
+            advertiser_id, plan_system="chengfang", promotion_scene="live", start_date=start_date, end_date=end_date,
+            metrics=GLOBAL_VIDEO_ACTIVITY_FIELDS, filter_context=context, data_period="UNI_DATA",
+        )
+        for row in rows:
+            _require_zero_global_activity(row.get("metrics"), GLOBAL_VIDEO_ACTIVITY_FIELDS, "全域期间素材报表")
+        return [str(config.request_id or ""), *request_ids]
+
     def list_chengfang_live_material_report(
         self, advertiser_id: Any, ad_id: Any, *, start_date: str, end_date: str,
         metrics: Iterable[str], plan_detail: Optional[Mapping[str, Any]] = None,
@@ -1038,7 +1097,7 @@ class QianchuanOfficialApiService:
         fresh GET. The complete catalog includes paused and waiting-live peers.
         Any peer whose anchor cannot be established prevents attribution.
         """
-        from services.chengfang_material_metrics import DATA_PERIOD, chengfang_live_context
+        from services.chengfang_material_metrics import DATA_PERIOD, PERIOD_ATTRIBUTION, chengfang_live_context
 
         requested_metrics = tuple(dict.fromkeys(str(field) for field in metrics if str(field)))
         if not requested_metrics:
@@ -1090,27 +1149,40 @@ class QianchuanOfficialApiService:
                     raise ApiRequestError("同一抖音号存在多个乘方直播计划，素材报表不能唯一归属当前计划", code="client_metric_scope")
         if not found_target:
             raise ApiRequestError("完整乘方计划目录未包含当前计划", code="client_metric_scope")
-        # ALL_DATA includes the anchor's whole reporting period. A different
-        # global plan on that anchor would make attribution to this ad unsafe.
+        # A paused record may remain in the catalog after switching systems.
+        # Its current state cannot rule out earlier activity inside this window.
         from services.chengfang_material_metrics import _blocks, _one_id
+        paused_global_ids = set()
         for bid_type in bid_types:
             global_plans, global_requests = self.list_plans(
                 aid, marketing_goal="LIVE_PROM_GOODS", adlab_scene="UNI_PROJECT",
                 start_time=catalog_start, end_time=catalog_end, verify_stability=True,
-                filtering={"smart_bid_type": bid_type})
+                filtering={"smart_bid_type": bid_type}, fields=GLOBAL_PLAN_ACTIVITY_FIELDS)
             request_ids.extend(global_requests)
             for peer in global_plans:
                 peer_id = require_digit_id(peer.get("ad_id"), "ad_id")
+                detail_status = ""
                 try:
                     anchor = _one_id(_blocks(peer), ("anchor_id", "aweme_id", "aweme_uid"), "抖音号ID")
                 except ApiRequestError as exc:
                     if exc.code != "client_metric_scope_missing":
                         raise
-                    peer, peer_response = self.get_plan_detail(aid, peer_id)
+                    peer_detail, peer_response = self.get_plan_detail(aid, peer_id)
                     request_ids.append(str(peer_response.request_id or ""))
-                    anchor = _one_id(_blocks(peer), ("anchor_id", "aweme_id", "aweme_uid"), "抖音号ID")
+                    detail_status = peer_detail["platform_status"]
+                    blocks = _blocks(peer_detail)
+                    if (_one_id(blocks, ("ad_id", "adId"), "主计划ID") != peer_id
+                            or _one_id(blocks, ("advertiser_id", "aavid", "aadvid"), "千川账户") != aid):
+                        raise ApiRequestError("全域计划详情与目录归属不一致", code="client_metric_scope")
+                    anchor = _one_id(blocks, ("anchor_id", "aweme_id", "aweme_uid"), "抖音号ID")
                 if anchor == context["anchor_id"] and peer_id != pid:
-                    raise ApiRequestError("同一抖音号还存在其他全域计划，整体素材数据无法唯一归属", code="client_metric_scope")
+                    raw = peer["raw"]
+                    ad_info = raw["ad_info"] if isinstance(raw.get("ad_info"), Mapping) else raw
+                    if ad_info.get("status") not in {"DISABLE", "SYSTEM_DISABLE"} or detail_status in {"active", "waiting_live"}:
+                        raise ApiRequestError("同一抖音号存在其他全域计划，未确认暂停，整体素材数据无法唯一归属",
+                                              code="client_metric_scope")
+                    _require_zero_global_activity(raw.get("stats_info"), GLOBAL_PLAN_ACTIVITY_FIELDS, "全域计划报表")
+                    paused_global_ids.add(peer_id)
         proof_requests = list(request_ids)
         rows, report_requests = self.list_material_report(
             aid, plan_system="chengfang", promotion_scene="live", start_date=start_date,
@@ -1124,6 +1196,11 @@ class QianchuanOfficialApiService:
             row["raw"] = {**row["raw"], "metrics": {
                 field: value for field, value in (row["raw"].get("metrics") or {}).items() if field in requested_metrics}}
         request_ids.extend(report_requests)
+        if paused_global_ids:
+            # Read UNI_DATA last to check for activity reported during the ALL_DATA read.
+            global_proof = self._verify_inactive_global_period(aid, context, start_date=start_date, end_date=end_date)
+            proof_requests.extend(global_proof)
+            request_ids.extend(global_proof)
         scope = {**context, "metric_scope": "chengfang_anchor_material",
                  "attribution": "unique_plan_in_complete_catalog", "observed_at": observed_at,
                  "catalog_start_time": catalog_start, "catalog_end_time": catalog_end,
@@ -1134,6 +1211,9 @@ class QianchuanOfficialApiService:
                  "optional_metric_fields": [],
                  "optional_metric_errors": [], "optional_metric_request_ids": [],
                  "report_request_ids": list(report_requests), "proof_request_ids": proof_requests}
+        if paused_global_ids:
+            scope.update(attribution=PERIOD_ATTRIBUTION, paused_global_plan_count=len(paused_global_ids),
+                         global_inactivity_period="UNI_DATA")
         return rows, [value for value in request_ids if value], scope
 
     def list_control_tasks(
