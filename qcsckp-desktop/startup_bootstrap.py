@@ -807,9 +807,13 @@ def _repair_license_connection() -> int:
         )
         return 0 if result["success"] else 2
     except Exception as exc:
-        from services.license_transport import describe_network_error
+        try:
+            from services.license_transport import describe_network_error
 
-        detail = describe_network_error(exc)
+            detail = describe_network_error(exc)
+        except Exception:
+            # The transport module itself may be what failed to import.
+            detail = {"kind": type(exc).__name__, "message": "请检查安装包完整性并联系作者"}
         startup_log("license_repair_failed=" + detail["kind"])
         native_message("授权连接修复未完成：" + detail["message"] + "。原激活凭证未改动。")
         return 2
@@ -823,8 +827,6 @@ def _main_impl() -> int:
     mark_startup_phase("bootstrap", f"frozen={bool(getattr(sys, 'frozen', False))}")
     if "--diagnose-startup" in sys.argv[1:]:
         return _run_diagnostics()
-    if "--repair-license-connection" in sys.argv[1:]:
-        return _repair_license_connection()
     try:
         mark_startup_phase("package_integrity")
         issues = validate_package_integrity()
@@ -869,6 +871,13 @@ def _main_impl() -> int:
 
 
 def main() -> int:
+    # The repair launcher must not switch profiles, copy business data, ask
+    # for telemetry consent, or depend on another channel having exited.
+    if "--repair-license-connection" in sys.argv[1:]:
+        from release_configuration import enforce_packaged_configuration
+        enforce_packaged_configuration()
+        install_exception_hooks()
+        return _repair_license_connection()
     from channel_runtime import InstanceLease, prepare_profile
     from release_identity import CHANNEL, CHANNELS, DISPLAY_VERSION
     from services.diagnostics import start_worker, stop_worker
