@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 from config import CURRENT_VERSION, DATA_DIR, TEST_MODE
 from services.qianchuan_session import current_session_owner
-from services.material_metric_contract import REPORT_SCOPE_LABEL
+from services.material_metric_contract import PERIOD_SCOPE_LABEL, REPORT_SCOPE_LABEL
 from utils.log import logger
 from utils.sqlite_store import SQLiteStore, init_sqlite_schema
 
@@ -41,13 +41,23 @@ def _zero_display_eligible():
             "AND CASE WHEN json_valid(t.capability_json) THEN "
             "json_extract(t.capability_json,'$.material_sync_complete')=1 "
             "AND json_extract(t.capability_json,'$.material_metric_source')='chengfang_anchor_material_report' "
-            "AND json_extract(t.capability_json,'$.material_metric_scope.data_period')='ALL_DATA' "
+            "AND json_extract(t.capability_json,'$.material_metric_scope.data_period') IN ('ALL_DATA','OVER_ALL_DATA') "
             "AND json_array_length(t.capability_json,'$.material_metric_evidence.requested_fields')>0 "
             "ELSE 0 END THEN 1 ELSE 0 END")
 
 
 def _metric_contract_since(alias="t"):
     return f"COALESCE(CASE WHEN json_valid({alias}.capability_json) THEN json_extract({alias}.capability_json,'$.material_metric_contract_since') END,'')"
+
+
+def _report_metric_period(alias="t"):
+    return f"COALESCE(CASE WHEN json_valid({alias}.capability_json) THEN json_extract({alias}.capability_json,'$.material_metric_scope.data_period') END,'')"
+
+
+def _scope_label(report_count: Any, chengfang_period_count: Any) -> str:
+    reports, periods = int(report_count or 0), int(chengfang_period_count or 0)
+    labels = ([REPORT_SCOPE_LABEL] if reports > periods else []) + ([PERIOD_SCOPE_LABEL] if periods else [])
+    return "；".join(labels) if reports else ""
 
 
 def _report_metric_source(alias="t"):
@@ -247,7 +257,8 @@ class OptimizedDashboardQueries:
             "MAX(CASE WHEN t.last_status IN ('error','failed','authorization_required') THEN 1 ELSE 0 END) AS collection_failed, "
             "MAX(CASE WHEN t.last_status='collecting' THEN 1 ELSE 0 END) AS collecting, "
             f"SUM({_zero_display_eligible()}) AS zero_display_count, "
-            f"SUM({_report_metric_source()}) AS report_scope_count "
+            f"SUM({_report_metric_source()}) AS report_scope_count, "
+            f"SUM(CASE WHEN {_report_metric_source()} AND {_report_metric_period()}='OVER_ALL_DATA' THEN 1 ELSE 0 END) AS chengfang_period_count "
             "FROM pmc_promotion_material_latest l "
             "INNER JOIN promotion_target t ON t.target_uid=l.target_uid "
             "INNER JOIN qianchuan_account a ON a.account_uid=t.account_uid "
@@ -284,7 +295,7 @@ class OptimizedDashboardQueries:
             "reportedMaterialCount": int(data.get("material_count") or 0)-int(data.get("no_report_count") or 0),
             "missingReportedMetricCount": int(data.get("missing_reported_count") or 0),
             "collectionStatus": "failed" if data.get("collection_failed") else "collecting" if data.get("collecting") else "complete",
-            "metricScopeLabel": REPORT_SCOPE_LABEL if int(data.get("report_scope_count") or 0) else "",
+            "metricScopeLabel": _scope_label(data.get("report_scope_count"), data.get("chengfang_period_count")),
             "metricQuality": (
                 "empty" if not int(data.get("material_count") or 0) else
                 "missing" if int(data.get("missing_reported_count") or 0) else
@@ -334,6 +345,7 @@ class OptimizedDashboardQueries:
                        {_zero_display_eligible()} AS zero_display_eligible,
                        CASE WHEN json_valid(t.capability_json) THEN json_extract(t.capability_json,'$.material_metric_evidence.requested_fields') END AS requested_metric_fields,
                        {_report_metric_source()} AS report_metric_source,
+                       {_report_metric_period()} AS report_metric_period,
                        {_metric_contract_since()} AS metric_contract_since
                 FROM pmc_promotion_material_latest l
                 INNER JOIN promotion_target t ON t.target_uid=l.target_uid
@@ -426,7 +438,8 @@ class OptimizedDashboardQueries:
                     "planSystem": str(row.get("plan_system") or "unknown"),
                     "metricRowState": str(row.get("metric_row_state") or "legacy_unknown"),
                     "displayZeroFields": display_zero_fields,
-                    "metricScopeLabel": REPORT_SCOPE_LABEL if row.get("report_metric_source") else "",
+                    "metricScopeLabel": _scope_label(row.get("report_metric_source"),
+                                                     row.get("report_metric_source") and row.get("report_metric_period") == "OVER_ALL_DATA"),
                     "productIds": [str(v) for v in product_ids if str(v or "").strip()],
                     "title": str(row.get("video_name") or "未命名"),
                     "materialStatus": row.get("material_status"),

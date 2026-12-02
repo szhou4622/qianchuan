@@ -12,6 +12,7 @@ DOCUMENT_ID = "1804363488115850"
 REPORT_DOCUMENT_ID = "1823297941140569"
 REPORT_SOURCE = "chengfang_anchor_material_report"
 REPORT_SCOPE_LABEL = "乘方：对应抖音号素材整体数据"
+PERIOD_SCOPE_LABEL = "乘方：对应抖音号素材乘方期间数据（展现、点击等流量指标不可用）"
 OPTIONAL_REPORT_FIELDS = {
     "live_show_count_for_roi2_v2", "live_watch_count_for_roi2_v2",
     "live_cvr_rate_for_roi2_v2", "live_convert_rate_for_roi2_v2",
@@ -111,6 +112,7 @@ def evidence(materials, snapshots, *, requested_fields, report_units, observed_a
         "catalog_observed_at", "catalog_complete", "matching_plan_count",
         "report_observed_at", "report_complete", "ad_id_filtered",
         "catalog_start_time", "catalog_end_time", "catalog_plan_count", "start_date", "end_date",
+        "paused_global_plan_count", "global_inactivity_period",
     ) if key in scope and isinstance(scope[key], (str, int, float, bool, type(None)))}
     for key in ("catalog_bid_types", "proof_request_ids", "report_request_ids", "optional_metric_request_ids"):
         values = scope.get(key)
@@ -179,7 +181,7 @@ def evidence(materials, snapshots, *, requested_fields, report_units, observed_a
             "sample_limit": 6, "samples": samples}
     if is_report:
         result["scope"] = safe_scope
-        result["scope_label"] = REPORT_SCOPE_LABEL
+        result["scope_label"] = PERIOD_SCOPE_LABEL if scope.get("data_period") == "OVER_ALL_DATA" else REPORT_SCOPE_LABEL
         result["optional_metric_error_count"] = len(optional_errors)
         result["report_rows_present"] = sum(
             1 for material in materials

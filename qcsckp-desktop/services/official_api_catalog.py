@@ -279,9 +279,13 @@ def _sync_account(
         aavid,
         progress_callback=catalog_progress,
     )
+    # This aavid was already resolved from the current grant above. Another
+    # shop/enterprise subject failing to expand says nothing about this
+    # account's own four-class pagination, so it must not leave the catalog
+    # permanently partial. An incomplete chain still blocks removal decisions
+    # (see the guards above), which is the only place it matters.
     evidence["account_chain"] = account_evidence
-    if not account_evidence.get("complete"):
-        evidence["complete"] = False
+    evidence["account_chain_complete"] = bool(account_evidence.get("complete"))
     existing = {
         str(row.get("ad_id") or ""): row
         for row in _catalog_local_call(list_promotion_targets, owner_username=account.get("owner_username"), db=db)

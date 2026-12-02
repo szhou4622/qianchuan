@@ -1029,10 +1029,21 @@ def _window_scope_is_current(db: SQLiteStore, task: dict) -> bool:
     return True
 
 
+def _current_auth_generation() -> str:
+    """Non-secret marker of the saved grant; empty when it cannot be read."""
+    try:
+        from services.qianchuan_open_api.token_provider import get_authorization_identity
+
+        return str(get_authorization_identity().get("auth_generation") or "")
+    except Exception:
+        return ""
+
+
 def _process_window(db: SQLiteStore, task: dict[str, Any]) -> None:
     aid = str(task.get("aavid") or "")
     object_type = str(task.get("object_type") or "ACCOUNT")
     object_id = str(task.get("object_id") or "")
+    auth_generation = _current_auth_generation()
     try:
         if not _window_scope_is_current(db, task):
             _finish_task(db, task, status="cancelled", error="账户或监控对象已切换")
@@ -1104,7 +1115,14 @@ def _process_window(db: SQLiteStore, task: dict[str, Any]) -> None:
                 )
     except Exception as exc:
         attempt = max(1, int(task.get("attempt_count") or 1))
-        if isinstance(exc, (ApiTokenError, ApiPermissionError)):
+        current_generation = _current_auth_generation() if isinstance(exc, ApiTokenError) else ""
+        if current_generation and current_generation != auth_generation:
+            # The grant was replaced while this window was reading, e.g. the
+            # old refresh_token was revoked by the user's re-authorization.
+            # The failure belongs to the old grant; retry under the new one.
+            retry_at = (datetime.now() + timedelta(seconds=30)).strftime("%Y-%m-%d %H:%M:%S")
+            _finish_task(db, task, status="backoff", error=str(exc), next_attempt_at=retry_at)
+        elif isinstance(exc, (ApiTokenError, ApiPermissionError)):
             _finish_task(db, task, status="failed", error=str(exc))
         elif isinstance(exc, ApiRateLimitError):
             delay = max(int(getattr(exc, "retry_after", 0)), min(15 * 60, 120 * (2 ** min(3, attempt - 1))))

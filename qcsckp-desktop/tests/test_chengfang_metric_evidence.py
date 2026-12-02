@@ -50,10 +50,11 @@ class ChengfangMetricEvidenceTests(unittest.TestCase):
             self.store.insert("pmc_promotion_material_latest", snapshot)
             materials.append(material)
             snapshots.append(snapshot)
-        scope = {"metric_scope": "chengfang_anchor_material", "attribution": "unique_plan_in_complete_catalog",
+        scope = {"metric_scope": "chengfang_anchor_material", "attribution": "unique_contributing_plan_in_period",
                  "aadvid": "1001", "ad_id": "2001", "anchor_id": "987654321098765",
                  "ecp_app_id": "1", "data_period": "ALL_DATA", "private_name": "private-scope-name",
                  "catalog_plan_count": 2, "catalog_start_time": self.now[:10]+' 00:00:00',
+                 "paused_global_plan_count": 1, "global_inactivity_period": "UNI_DATA",
                  "catalog_bid_types": ["SMART_BID_CUSTOM", "SMART_BID_CONSERVATIVE"],
                  "proof_request_ids": ["202609102230009999ABCDEF"]}
         if optional_errors is not None:
@@ -90,8 +91,10 @@ class ChengfangMetricEvidenceTests(unittest.TestCase):
         trace = report["material_metric_evidence"][0]
         self.assertEqual(REPORT_SOURCE, trace["source"])
         self.assertEqual("1823297941140569", trace["document_id"])
-        self.assertEqual("unique_plan_in_complete_catalog", trace["scope"]["attribution"])
+        self.assertEqual("unique_contributing_plan_in_period", trace["scope"]["attribution"])
         self.assertEqual(2,trace['scope']['catalog_plan_count'])
+        self.assertEqual(1, trace["scope"]["paused_global_plan_count"])
+        self.assertEqual("UNI_DATA", trace["scope"]["global_inactivity_period"])
         self.assertEqual(["SMART_BID_CUSTOM", "SMART_BID_CONSERVATIVE"],trace['scope']['catalog_bid_types'])
         self.assertEqual(["202609102230009999ABCDEF"],trace['scope']['proof_request_ids'])
         self.assertTrue(trace["scope"]["anchor_id"].startswith("sha256:"))
