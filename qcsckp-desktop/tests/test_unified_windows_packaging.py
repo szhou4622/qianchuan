@@ -21,13 +21,14 @@ POWERSHELL = shutil.which("powershell.exe") or shutil.which("pwsh")
 REQUIRED = (
     "QCSCKP.exe", "VERSION.txt", "bin/package-layout.json", "bin/python312.dll", "bin/release.json",
     "bin/DEFAULT-CONFIG.json", "bin/apply_channel_update.ps1", "bin/static/index.html",
+    "bin/_ssl.pyd", "bin/libssl-3.dll", "bin/libcrypto-3.dll", "bin/certifi/cacert.pem",
     "bin/static/license.html", "bin/pythonnet/runtime/Python.Runtime.dll",
     "bin/clr_loader/ffi/dlls/amd64/ClrLoader.dll",
     "bin/webview/lib/Microsoft.Web.WebView2.Core.dll",
     "bin/webview/lib/Microsoft.Web.WebView2.WinForms.dll",
     "bin/webview/lib/WebBrowserInterop.x64.dll",
     "bin/webview/lib/runtimes/win-x64/native/WebView2Loader.dll",
-    "runtime/MicrosoftEdgeWebview2Setup.exe",
+    "runtime/MicrosoftEdgeWebview2Setup.exe", "QCSCKP-License-Repair.cmd",
 )
 
 
