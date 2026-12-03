@@ -4068,8 +4068,8 @@ class OfficialApiBackendTests(unittest.TestCase):
         calls = []
         progress = []
 
-        def fake_list(_advertiser_id, *, marketing_goal, adlab_scene, **_kwargs):
-            calls.append((marketing_goal, adlab_scene))
+        def fake_list(_advertiser_id, *, marketing_goal, adlab_scene, filtering=None, **_kwargs):
+            calls.append((marketing_goal, adlab_scene, (filtering or {}).get("smart_bid_type")))
             return [], [f"req-{len(calls)}"]
 
         with patch.object(service, "list_plans", side_effect=fake_list):
@@ -4081,13 +4081,18 @@ class OfficialApiBackendTests(unittest.TestCase):
         self.assertEqual([], rows)
         self.assertEqual(
             {
-                ("LIVE_PROM_GOODS", "OVERALL_PROJECT"),
-                ("VIDEO_PROM_GOODS", "OVERALL_PROJECT"),
-                ("LIVE_PROM_GOODS", "UNI_PROJECT"),
-                ("VIDEO_PROM_GOODS", "UNI_PROJECT"),
+                (goal, scene, bid_type)
+                for goal, scene in (
+                    ("LIVE_PROM_GOODS", "OVERALL_PROJECT"),
+                    ("VIDEO_PROM_GOODS", "OVERALL_PROJECT"),
+                    ("LIVE_PROM_GOODS", "UNI_PROJECT"),
+                    ("VIDEO_PROM_GOODS", "UNI_PROJECT"),
+                )
+                for bid_type in ("SMART_BID_CUSTOM", "SMART_BID_CONSERVATIVE")
             },
             set(calls),
         )
+        self.assertEqual(8, len(calls))
         self.assertEqual(
             {
                 "chengfang_live",
@@ -4102,6 +4107,67 @@ class OfficialApiBackendTests(unittest.TestCase):
         self.assertEqual(0, progress[0]["completed_classes"])
         self.assertEqual(4, progress[-1]["completed_classes"])
         self.assertEqual(4, progress[-1]["class_total"])
+
+    def test_all_plan_catalog_includes_conservative_bid_plans(self):
+        # The real endpoint returns only SMART_BID_CUSTOM when the filter is
+        # omitted, so a catalog built without it silently drops 放量 plans.
+        live_rows = {
+            "SMART_BID_CUSTOM": [{"ad_id": 1804998056156301, "name": "控成本计划",
+                                  "adlab_scene": "UNI_PROJECT", "marketing_goal": "LIVE_PROM_GOODS"}],
+            "SMART_BID_CONSERVATIVE": [{"ad_id": 1804998056156302, "name": "放量计划",
+                                        "adlab_scene": "UNI_PROJECT", "marketing_goal": "LIVE_PROM_GOODS"}],
+        }
+
+        class Client(_CaptureClient):
+            def __init__(self):
+                super().__init__()
+                self.queries = []
+
+            def get_all_pages(self, endpoint, query, **kwargs):
+                self.queries.append(dict(query))
+                if query.get("adlab_scene") != "UNI_PROJECT" or query.get("marketing_goal") != "LIVE_PROM_GOODS":
+                    return [], ["req-empty"]
+                bid_type = (query.get("filtering") or {}).get("smart_bid_type", "SMART_BID_CUSTOM")
+                return list(live_rows[bid_type]), ["req-" + bid_type]
+
+        client = Client()
+        rows, evidence = QianchuanOfficialApiService(client).list_all_plans("1854823495704009")
+
+        self.assertEqual({"1804998056156301", "1804998056156302"}, {row["ad_id"] for row in rows})
+        self.assertTrue(evidence["complete"])
+        live = evidence["classes"]["global_live"]
+        self.assertEqual(2, live["count"])
+        self.assertEqual({"SMART_BID_CUSTOM": {"complete": True, "count": 1},
+                          "SMART_BID_CONSERVATIVE": {"complete": True, "count": 1}}, live["bid_types"])
+        self.assertEqual(["req-SMART_BID_CUSTOM", "req-SMART_BID_CONSERVATIVE"], live["request_ids"])
+        self.assertTrue(all("smart_bid_type" in (query.get("filtering") or {}) for query in client.queries))
+
+    def test_failed_bid_type_keeps_read_plans_but_catalog_is_partial(self):
+        service = QianchuanOfficialApiService(_CaptureClient())
+
+        def fake_list(_advertiser_id, *, marketing_goal, adlab_scene, filtering=None, **_kwargs):
+            if (filtering or {}).get("smart_bid_type") == "SMART_BID_CONSERVATIVE":
+                if (marketing_goal, adlab_scene) == ("LIVE_PROM_GOODS", "UNI_PROJECT"):
+                    raise ApiRequestError("系统请求频率超限", code="40100")
+                return [], ["req-conservative"]
+            if (marketing_goal, adlab_scene) == ("LIVE_PROM_GOODS", "UNI_PROJECT"):
+                return [{"ad_id": "1804998056156301", "plan_system": "global", "promotion_scene": "live"}], ["req-c"]
+            return [], ["req-custom"]
+
+        with patch.object(service, "list_plans", side_effect=fake_list):
+            rows, evidence = service.list_all_plans("1854823495704009")
+
+        # Plans already read are kept, but nothing may be marked missing.
+        self.assertEqual(["1804998056156301"], [row["ad_id"] for row in rows])
+        self.assertFalse(evidence["complete"])
+        live = evidence["classes"]["global_live"]
+        self.assertFalse(live["complete"])
+        self.assertEqual(1, live["count"])
+        self.assertTrue(live["bid_types"]["SMART_BID_CUSTOM"]["complete"])
+        self.assertFalse(live["bid_types"]["SMART_BID_CONSERVATIVE"]["complete"])
+        self.assertIn("放量计划", live["error"])
+        self.assertIn("系统请求频率超限", live["error"])
+        self.assertTrue(evidence["classes"]["global_product"]["complete"])
 
     def test_live_plan_list_ad_info_wrapper_is_normalized(self):
         plan = normalize_plan(
