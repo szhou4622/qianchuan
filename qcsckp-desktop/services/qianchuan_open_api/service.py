@@ -282,6 +282,11 @@ class QianchuanOfficialApiService:
     OPERATION_LOGS = "/open_api/v1.0/qianchuan/tools/log_search/"
 
     MARKETING_GOALS = ("LIVE_PROM_GOODS", "VIDEO_PROM_GOODS")
+    # Without filtering.smart_bid_type the list endpoint silently returns
+    # only SMART_BID_CUSTOM plans, so every list that must be complete reads
+    # both delivery modes explicitly.
+    PLAN_BID_TYPES = ("SMART_BID_CUSTOM", "SMART_BID_CONSERVATIVE")
+    PLAN_BID_TYPE_LABELS = {"SMART_BID_CUSTOM": "控成本", "SMART_BID_CONSERVATIVE": "放量"}
     REPORT_MATERIAL_TOPICS = {
         ("chengfang", "live"): "OVERALL_ROI_LIVE_MATERIAL_VIDEO",
         ("chengfang", "product"): "OVERALL_ROI_PRODUCT_MATERIAL",
@@ -648,29 +653,45 @@ class QianchuanOfficialApiService:
                         "discovered_plans": len(combined),
                     }
                 )
-            try:
-                plans, request_ids = self.list_plans(
-                    aid,
-                    marketing_goal=goal,
-                    adlab_scene=scene,
-                )
-                combined.extend(plans)
-                evidence["classes"][class_key] = {
-                    "complete": True,
-                    "count": len(plans),
-                    "marketing_goal": goal,
-                    "adlab_scene": scene,
-                    "request_ids": request_ids,
-                }
-            except Exception as exc:
+            class_plans: dict[str, dict[str, Any]] = {}
+            class_requests: list[str] = []
+            bid_evidence: dict[str, dict[str, Any]] = {}
+            for bid_type in self.PLAN_BID_TYPES:
+                try:
+                    plans, request_ids = self.list_plans(
+                        aid,
+                        marketing_goal=goal,
+                        adlab_scene=scene,
+                        filtering={"smart_bid_type": bid_type},
+                    )
+                except Exception as exc:
+                    bid_evidence[bid_type] = {"complete": False, "count": 0, "error": str(exc)}
+                    continue
+                for plan in plans:
+                    if plan.get("ad_id"):
+                        class_plans[str(plan["ad_id"])] = plan
+                class_requests.extend(request_ids)
+                bid_evidence[bid_type] = {"complete": True, "count": len(plans)}
+            # Plans read from a mode that succeeded are still saved; only the
+            # completeness claim (which drives "missing" marking) needs both.
+            combined.extend(class_plans.values())
+            class_complete = all(item["complete"] for item in bid_evidence.values())
+            entry: dict[str, Any] = {
+                "complete": class_complete,
+                "count": len(class_plans),
+                "marketing_goal": goal,
+                "adlab_scene": scene,
+                "request_ids": class_requests,
+                "bid_types": bid_evidence,
+            }
+            if not class_complete:
                 evidence["complete"] = False
-                evidence["classes"][class_key] = {
-                    "complete": False,
-                    "count": 0,
-                    "marketing_goal": goal,
-                    "adlab_scene": scene,
-                    "error": str(exc),
-                }
+                entry["error"] = "; ".join(
+                    f"{self.PLAN_BID_TYPE_LABELS[bid_type]}计划：{item['error']}"
+                    for bid_type, item in bid_evidence.items()
+                    if not item["complete"]
+                )
+            evidence["classes"][class_key] = entry
             if progress_callback:
                 progress_callback(
                     {
@@ -1117,7 +1138,7 @@ class QianchuanOfficialApiService:
         proven_peers = {}
         # The list endpoint otherwise silently defaults to CUSTOM and can
         # omit a competing volume plan using the same anchor and material.
-        bid_types = ("SMART_BID_CUSTOM", "SMART_BID_CONSERVATIVE")
+        bid_types = self.PLAN_BID_TYPES
         for bid_type in bid_types:
             plans, catalog_requests = self.list_plans(
                 aid, marketing_goal="LIVE_PROM_GOODS", adlab_scene="OVERALL_PROJECT",
