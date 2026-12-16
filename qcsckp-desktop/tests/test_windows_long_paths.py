@@ -20,7 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(os.name == 'nt', 'Windows extended-length paths')
 class WindowsLongPathTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='qcsckp-long-path-test-'))
+        # resolve(): TEMP may be an 8.3 short path (e.g. RUNNER~1 on CI), while
+        # safe_extract returns resolved paths; the helper compares both prefixes.
+        self.root = Path(tempfile.mkdtemp(prefix='qcsckp-long-path-test-')).resolve()
         self.addCleanup(self._cleanup)
         self.long_relative = 'bin/lark_oapi/' + 'a' * 90 + '/' + 'b' * 90 + '/model_' + 'c' * 50 + '.py'
 
