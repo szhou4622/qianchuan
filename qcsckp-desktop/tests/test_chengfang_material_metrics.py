@@ -31,6 +31,15 @@ def plan(pid="2001", anchor="8001", *, state="DISABLE", **extra):
             "delivery_setting": {"smart_bid_type": "SMART_BID_CUSTOM"}, **extra}
 
 
+def list_row(p, rooms=None, **extra):
+    """A uni_promotion/list row as the real API returns it: ad_info has no
+    anchor UID, and room_info.anchor_id is the user-chosen 抖音号 string."""
+    ad_info = {key: value for key, value in p.items() if key not in ("aweme_id", "anchor_id", "aweme_uid")}
+    if rooms is None:
+        rooms = [{"anchor_id": "shop" + str(p.get("aweme_id") or ""), "anchor_name": "shop"}]
+    return {"ad_info": ad_info, "room_info": deepcopy(rooms), **extra}
+
+
 class ReadClient:
     def __init__(self):
         self.detail = plan()
@@ -70,7 +79,8 @@ class ReadClient:
             return ApiResponse({'custom_config_datas':[{'data_topic':'OVERALL_ROI_LIVE_MATERIAL_VIDEO','metrics':[{'field':'stat_cost_for_roi2','unit':3}]}]}, {}, 'config-request')
         value = self.detail if query["ad_id"] == "2001" else self.peer_details.get(query["ad_id"])
         if value is None:
-            value = next(p for p in self.plans if p["ad_id"] == query["ad_id"])
+            known = self.plans + self.global_plans + [p for rows in self.bid_catalogs.values() for p in rows]
+            value = next(p for p in known if p["ad_id"] == query["ad_id"])
         return ApiResponse(deepcopy(value), {}, "detail-request")
 
     def get_all_pages(self, endpoint, query, **kwargs):
@@ -79,11 +89,11 @@ class ReadClient:
             if self.catalog_error:
                 raise self.catalog_error
             if query.get("adlab_scene") == "UNI_PROJECT":
-                return [{"ad_info": deepcopy(p), "stats_info": deepcopy(self.global_stats.get(p["ad_id"], {})),
-                         "room_info": deepcopy(self.global_rooms.get(p["ad_id"], []))}
+                return [list_row(p, self.global_rooms.get(p["ad_id"]),
+                                 stats_info=deepcopy(self.global_stats.get(p["ad_id"], {})))
                         for p in self.global_plans], ["global-catalog-request"]
             plans = self.bid_catalogs.get(query.get("filtering", {}).get("smart_bid_type"), self.plans)
-            return [{"ad_info": deepcopy(p)} for p in plans], ["catalog-request"]
+            return [list_row(p) for p in plans], ["catalog-request"]
         if endpoint == QianchuanOfficialApiService.REPORT_DATA:
             if query.get("data_period") == "UNI_DATA":
                 if self.global_period_error:
@@ -116,7 +126,9 @@ class ChengfangMetricTests(unittest.TestCase):
         rows, ids, scope = self.strict_read(client)
         self.assertEqual("unique_plan_in_complete_catalog", scope["attribution"])
         self.assertEqual("8001", scope["anchor_id"])
-        self.assertEqual(["detail-request", "catalog-request", "catalog-request", "global-catalog-request", "global-catalog-request", "report-request"], ids)
+        # List rows carry no anchor UID, so the other plan's detail is read once.
+        self.assertEqual(["detail-request", "catalog-request", "detail-request", "catalog-request",
+                          "global-catalog-request", "global-catalog-request", "report-request"], ids)
         catalogs = [c for c in client.calls if c[0] == QianchuanOfficialApiService.PLAN_LIST and c[1]['adlab_scene']=='OVERALL_PROJECT']
         self.assertEqual(["SMART_BID_CUSTOM", "SMART_BID_CONSERVATIVE"],
                          [c[1]["filtering"]["smart_bid_type"] for c in catalogs])
@@ -486,19 +498,40 @@ class ChengfangMetricTests(unittest.TestCase):
         with self.assertRaises(PaginationIntegrityError):
             self.strict_read(client)
 
-    def test_catalog_room_array_scopes_global_peers_to_the_same_anchor(self):
+    def detail_reads(self, client):
+        return [q["ad_id"] for ep, q, _ in client.calls if ep == QianchuanOfficialApiService.PLAN_DETAIL]
+
+    def test_list_room_anchor_is_a_display_id_and_never_scopes_global_peers(self):
+        # Real list rows return the 抖音号 (letters allowed) in room_info; the
+        # report filter needs the numeric UID that only plan detail returns.
         client = self.paused_global()
-        del client.global_plans[0]["aweme_id"]
-        client.global_rooms["2003"] = [{"anchor_id": "8002"}]
+        client.global_rooms["2003"] = [{"anchor_id": "8001"}]   # a numeric 抖音号 equal to our UID
+        client.global_plans[0]["aweme_id"] = "8002"             # but the detail UID differs
         _, _, scope = self.strict_read(client)
         self.assertNotIn("global_inactivity_period", scope)
-        self.assertFalse(any(q.get("data_period") == "UNI_DATA" for _, q, _ in client.calls))
-        client.global_rooms["2003"] = [{"anchor_id": "8001"}]
-        self.assertEqual(1, self.strict_read(client)[2]["paused_global_plan_count"])
-        self.assertFalse(any(q.get("ad_id") == "2003" for ep, q, _ in client.calls
-                             if ep == QianchuanOfficialApiService.PLAN_DETAIL))
-        client.global_rooms["2003"].append({"anchor_id": "8002"})
-        self.assertEqual(CHENGFANG_PERIOD, self.strict_read(client)[2]["data_period"])
+        self.assertIn("2003", self.detail_reads(client))
+        client = self.paused_global()
+        client.global_rooms["2003"] = [{"anchor_id": "abcShop"}]  # letters: not a UID
+        _, _, scope = self.strict_read(client)
+        self.assertEqual(1, scope["paused_global_plan_count"])
+        self.assertIn("2003", self.detail_reads(client))
+
+    def test_real_list_rows_with_letter_anchor_read_the_detail_uid(self):
+        client = ReadClient()
+        client.plans = [plan(), plan("2002", "8002")]
+        rows, _, scope = self.strict_read(client)
+        self.assertEqual("8001", scope["anchor_id"])
+        self.assertEqual("12.50", rows[0]["stats_info"]["stat_cost_for_roi2"])
+        report = next(q for ep, q, _ in client.calls if ep == QianchuanOfficialApiService.REPORT_DATA)
+        self.assertEqual(["8001"], next(f["values"] for f in report["filters"] if f["field"] == "anchor_id"))
+        # The other plan needs its own detail; this plan's detail is not read twice.
+        self.assertEqual(["2001", "2002"], sorted(self.detail_reads(client)))
+
+    def test_same_anchor_chengfang_peer_is_found_through_detail(self):
+        client = ReadClient()
+        client.plans = [plan(), plan("2002", "8001")]
+        with self.assertRaisesRegex(ApiRequestError, "多个乘方直播计划"):
+            self.strict_read(client)
 
     def test_missing_global_anchor_detail_must_match_list_plan_and_keep_list_stats(self):
         client = self.paused_global()

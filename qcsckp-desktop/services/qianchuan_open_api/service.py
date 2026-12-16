@@ -1156,9 +1156,16 @@ class QianchuanOfficialApiService:
                 except ApiRequestError as exc:
                     if exc.code != "client_metric_scope_missing":
                         raise
-                    peer, peer_response = self.get_plan_detail(aid, peer_id)
-                    request_ids.append(str(peer_response.request_id or ""))
-                    peer_context = chengfang_live_context(peer, advertiser_id=aid, ad_id=peer_id)
+                    if peer_id == pid:
+                        # List rows carry no anchor UID; this plan's detail was
+                        # read above, so reuse it instead of a second request.
+                        peer_context = context
+                    elif peer_id in proven_peers:
+                        peer_context = proven_peers[peer_id]
+                    else:
+                        peer, peer_response = self.get_plan_detail(aid, peer_id)
+                        request_ids.append(str(peer_response.request_id or ""))
+                        peer_context = chengfang_live_context(peer, advertiser_id=aid, ad_id=peer_id)
                 if peer_id in proven_peers and proven_peers[peer_id] != peer_context:
                     raise ApiRequestError("乘方计划归属在目录查询期间变化", code="client_metric_scope")
                 proven_peers[peer_id] = peer_context
