@@ -41,6 +41,7 @@ _STATE: Dict[str, Any] = {
     "phase_total": 0,
     "discovered_plans": 0,
     "saved_plans": 0,
+    "deferred_accounts": 0,
     "progress_percent": 0,
 }
 
@@ -88,6 +89,7 @@ def mark_catalog_sync_started(
                 "phase_total": 0,
                 "discovered_plans": 0,
                 "saved_plans": 0,
+                "deferred_accounts": 0,
                 "progress_percent": 1,
             }
         )
@@ -226,8 +228,10 @@ def finalize_catalog_sync(
     refreshed_account_uids: Optional[List[str]] = None,
     error: Any = "",
     db: Optional[SQLiteStore] = None,
+    deferred_account_uids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Persist honest completeness. No category is declared complete without evidence."""
+    deferred = [str(item or "").strip() for item in deferred_account_uids or [] if str(item or "").strip()]
     store = db or SQLiteStore()
     init_sqlite_schema(database=store.config.get("database"))
     owner = _owner_key(owner_username)
@@ -309,6 +313,7 @@ def finalize_catalog_sync(
             for item in refreshed_accounts
         )
         and not error
+        and not deferred
         else "partial"
     )
     error_text = str(error or "").strip()
@@ -327,7 +332,10 @@ def finalize_catalog_sync(
                 "message": (
                     error_text
                     or (
-                        "账户计划目录同步完成"
+                        f"本轮同步时间已用完：已同步 {len(refreshed_accounts)} 个账户，"
+                        f"其余 {len(deferred)} 个账户下一轮优先同步"
+                        if deferred
+                        else "账户计划目录同步完成"
                         if state_status == "complete"
                         else "目录已更新，但部分分类或分页尚未取得完整证据"
                     )
@@ -346,15 +354,16 @@ def finalize_catalog_sync(
                     _now() + timedelta(minutes=CATALOG_INTERVAL_MINUTES)
                 ),
                 "processed_accounts": len(refreshed_accounts),
-                "total_accounts": len(refreshed_accounts),
+                "total_accounts": len(refreshed_accounts) + len(deferred),
+                "deferred_accounts": len(deferred),
                 "current_account": "",
                 "requested_account_uid": (
-                    next(iter(refresh_scope)) if len(refresh_scope) == 1 else ""
+                    next(iter(refresh_scope)) if len(refresh_scope) == 1 and not deferred else ""
                 ),
                 "phase": "complete" if state_status == "complete" else "finished",
                 "phase_label": "同步完成" if state_status == "complete" else "同步结束",
                 "phase_current": len(refreshed_accounts),
-                "phase_total": len(refreshed_accounts),
+                "phase_total": len(refreshed_accounts) + len(deferred),
                 "progress_percent": 100,
             }
         )

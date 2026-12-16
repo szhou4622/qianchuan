@@ -426,6 +426,108 @@ class AuthorizationCollectionTests(unittest.TestCase):
         self.assertEqual(1, account["directory_selected"])
         service.list_all_plans.assert_not_called()
 
+    def _three_accounts(self, expire_on="", failure=None):
+        """Accounts 2001-2003; reading `expire_on` exhausts the pass budget."""
+        from services.qianchuan_accounts import make_account_uid
+        from services.qianchuan_open_api.collection_context import current_collection_context
+        self.db.delete("promotion_target", where={"account_uid": "account-a"})
+        self.db.delete("qianchuan_account", where={"account_uid": "account-a"})
+        self.uids = {}
+        for aavid in ("2001", "2002", "2003"):
+            self.uids[aavid] = make_account_uid(aavid, self.owner)
+            self.db.insert_or_update("qianchuan_account", {
+                "account_uid": self.uids[aavid], "owner_username": self.owner, "aavid": aavid,
+                "account_name": "account-" + aavid, "directory_selected": 1, "enabled": 1,
+                "catalog_status": "complete", "catalog_last_sync_at": "2026-12-01 08:00:00",
+            }, unique_fields=["account_uid"])
+        service = Mock()
+        service.list_business_accounts.return_value = (
+            [{"advertiser_id": aavid, "advertiser_name": "account-" + aavid} for aavid in self.uids],
+            {"complete": False})
+        self.read_order = []
+        self.expired = False
+        classes = {key: {"complete": True, "count": 0}
+                   for key in ("chengfang_live", "chengfang_product", "global_live", "global_product")}
+
+        def list_all_plans(aavid, progress_callback=None):
+            self.read_order.append(aavid)
+            if aavid == expire_on and not self.expired:
+                self.expired = True
+                current_collection_context().deadline = 0
+                if failure is not None:
+                    raise failure
+            return ([{"aavid": aavid, "ad_id": "3" + aavid, "plan_name": "plan-" + aavid,
+                      "promotion_scene": "product", "plan_system": "global", "platform_status": "active"}],
+                    {"complete": True, "classes": classes})
+
+        service.list_all_plans.side_effect = list_all_plans
+        self.stack.enter_context(patch.dict(catalog._LAST_ATTEMPT, clear=True))
+        return service
+
+    def _account(self, aavid):
+        return self.db.select_one("qianchuan_account", where={"account_uid": self.uids[aavid]})
+
+    def test_catalog_deadline_keeps_finished_accounts_and_defers_the_rest(self):
+        service = self._three_accounts(expire_on="2002")
+        with patch.object(catalog, "get_official_api_service", return_value=service):
+            result = catalog.run_catalog_sync(db=self.db)
+        self.assertEqual(["2001", "2002"], self.read_order)
+        self.assertEqual("partial", result["status"])
+        self.assertIn("其余 2 个账户下一轮优先同步", result["message"])
+        self.assertEqual("", result.get("error") or "")
+        # The finished account is recorded instead of being thrown away.
+        self.assertEqual("complete", self._account("2001")["catalog_status"])
+        self.assertNotEqual("2026-12-01 08:00:00", self._account("2001")["catalog_last_sync_at"])
+        # Cut-off and unreached accounts keep their previous status untouched.
+        for aavid in ("2002", "2003"):
+            row = self._account(aavid)
+            self.assertEqual(("complete", "2026-12-01 08:00:00"),
+                             (row["catalog_status"], row["catalog_last_sync_at"]))
+            self.assertNotEqual("api_sync_failed", row["last_status"])
+        # The cut-off account committed nothing after the deadline.
+        self.assertEqual({"32001"}, {row["ad_id"] for row in self.db.select("promotion_target")})
+
+    def test_next_catalog_pass_starts_with_accounts_cut_off_last_time(self):
+        service = self._three_accounts(expire_on="2002")
+        with patch.object(catalog, "get_official_api_service", return_value=service):
+            catalog.run_catalog_sync(db=self.db)
+            self.read_order.clear()
+            result = catalog.run_catalog_sync(db=self.db)
+        # Least recently attempted first: unreached 2003, then 2001; the
+        # cut-off 2002 was tried last, so one huge account cannot hog the head.
+        self.assertEqual(["2003", "2001", "2002"], self.read_order)
+        self.assertEqual("complete", result["status"])
+        self.assertEqual({"32001", "32002", "32003"}, {row["ad_id"] for row in self.db.select("promotion_target")})
+
+    def test_error_after_budget_is_spent_defers_instead_of_failing_account(self):
+        # A read that swallowed the deadline can surface as an unrelated error.
+        service = self._three_accounts(expire_on="2002", failure=RuntimeError("该账户不在当前官方 API 授权链中"))
+        with patch.object(catalog, "get_official_api_service", return_value=service):
+            result = catalog.run_catalog_sync(db=self.db)
+        self.assertEqual("partial", result["status"])
+        self.assertIn("其余 2 个账户", result["message"])
+        row = self._account("2002")
+        self.assertNotEqual("api_sync_failed", row["last_status"])
+        self.assertEqual("complete", row["catalog_status"])
+
+    def test_real_account_failure_within_budget_is_still_recorded(self):
+        service = self._three_accounts()
+        original = service.list_all_plans.side_effect
+
+        def flaky(aavid, progress_callback=None):
+            if aavid == "2002":
+                raise RuntimeError("系统请求频率超限")
+            return original(aavid, progress_callback)
+
+        service.list_all_plans.side_effect = flaky
+        with patch.object(catalog, "get_official_api_service", return_value=service):
+            result = catalog.run_catalog_sync(db=self.db)
+        self.assertEqual("partial", result["status"])
+        self.assertNotIn("下一轮优先同步", result["message"])
+        row = self._account("2002")
+        self.assertEqual(("partial", "api_sync_failed"), (row["catalog_status"], row["last_status"]))
+        self.assertEqual("complete", self._account("2003")["catalog_status"])
+
 
 if __name__ == "__main__":
     unittest.main()
