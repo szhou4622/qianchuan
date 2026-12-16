@@ -37,13 +37,12 @@ def _blocks(plan: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     for container in (raw, ad):
         for name in ("anchor_info", "aweme_info", "room_info", "delivery_setting"):
             block = container.get(name)
+            # room_info arrays are never anchor evidence: in uni_promotion/list
+            # their anchor_id is the user-chosen 抖音号 (may contain letters),
+            # not the numeric UID that plan detail and the report filter use.
+            # A list row therefore proves no anchor and falls back to detail.
             if isinstance(block, Mapping):
                 result.append(block)
-            elif name == "room_info" and container is raw and ad is not raw and isinstance(block, list):
-                for room in block:
-                    if not isinstance(room, Mapping) or room.get("anchor_id") in (None, ""):
-                        _fail("计划目录的直播间缺少抖音号ID", missing=True)
-                    result.append(room)
     return result
 
 
