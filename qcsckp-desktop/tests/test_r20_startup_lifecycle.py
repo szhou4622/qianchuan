@@ -172,7 +172,9 @@ class StartupLifecycleTests(unittest.TestCase):
 class DependencyRepairTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="qcsckp-r20-deps-")
-        self.root = Path(self.temp.name)
+        # resolve(): TEMP may be an 8.3 short path (e.g. RUNNER~1 on CI)
+        # while the code under test resolves the app root to its long form.
+        self.root = Path(self.temp.name).resolve()
         self.entries = []
         for name in bootstrap.REQUIRED_MANAGED_DEPENDENCIES:
             target = self.root / name

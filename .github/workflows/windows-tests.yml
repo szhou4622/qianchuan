@@ -1,0 +1,43 @@
+name: Windows tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - 官方API版-V1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: qcsckp-desktop
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: qcsckp-desktop/.python-version
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade uv
+          uv sync --frozen --no-install-project
+
+      # Users run the app on Beijing time; match it so date windows agree.
+      - name: Use China Standard Time
+        run: tzutil /s "China Standard Time"
+
+      - name: Run tests
+        run: uv run --no-sync python scripts/run_isolated_tests.py discover -s tests
