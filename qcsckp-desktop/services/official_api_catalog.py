@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from datetime import datetime
 from typing import Any, Optional
 
@@ -41,6 +42,10 @@ _PENDING_ALL = False
 _SCHEDULER_LOCK = threading.Lock()
 _SCHEDULER_THREAD: Optional[threading.Thread] = None
 _SCHEDULER_STOP = threading.Event()
+# Last time each (owner, account) catalog pass started. Passes start with the
+# least recently attempted account, so a pass cut off by its time budget does
+# not restart from the same first accounts and starve the rest forever.
+_LAST_ATTEMPT: dict[tuple[str, str], float] = {}
 
 
 def _now() -> str:
@@ -481,22 +486,31 @@ def _run_catalog_sync(account_uid: Any = "", *, db: Optional[SQLiteStore] = None
             error="尚未添加需要同步的千川账户",
             db=store,
         )
+    with _LOCK:
+        accounts.sort(key=lambda row: _LAST_ATTEMPT.get((owner, str(row.get("account_uid") or "")), 0.0))
     results: dict[str, dict[str, Any]] = {}
     complete: list[str] = []
+    finished: list[str] = []
+    deferred: list[str] = []
     for index, account in enumerate(accounts, 1):
         uid = str(account.get("account_uid") or "")
-        _catalog_local_call(mark_catalog_sync_progress,
-            processed_accounts=index - 1,
-            total_accounts=len(accounts),
-            current_account=account.get("account_name") or account.get("aavid"),
-            message=f"正在通过千川官方 API 同步 {account.get('account_name') or account.get('aavid')}",
-            phase="starting_account",
-            phase_label="开始同步账户",
-            phase_current=0,
-            phase_total=1,
-            account_progress_percent=1,
-        )
+        if _budget_exhausted():
+            deferred = [str(row.get("account_uid") or "") for row in accounts[index - 1:]]
+            break
+        with _LOCK:
+            _LAST_ATTEMPT[(owner, uid)] = time.monotonic()
         try:
+            _catalog_local_call(mark_catalog_sync_progress,
+                processed_accounts=index - 1,
+                total_accounts=len(accounts),
+                current_account=account.get("account_name") or account.get("aavid"),
+                message=f"正在通过千川官方 API 同步 {account.get('account_name') or account.get('aavid')}",
+                phase="starting_account",
+                phase_label="开始同步账户",
+                phase_current=0,
+                phase_total=1,
+                account_progress_percent=1,
+            )
             # Official API reads are protected by the shared endpoint/account
             # rate limiter. They must not reuse the legacy browser-wide lock:
             # a long catalog refresh would otherwise block a newly enabled
@@ -508,24 +522,43 @@ def _run_catalog_sync(account_uid: Any = "", *, db: Optional[SQLiteStore] = None
                 total_accounts=len(accounts),
             )
             results[uid] = result
+            finished.append(uid)
             if result.get("complete"):
                 complete.append(uid)
         except (AuthorizationContextChanged, CollectionCancelledError):
             raise
         except Exception as exc:
+            # Reads may swallow the deadline into an incomplete result and
+            # fail later with an unrelated message; once the budget is gone,
+            # this account was cut off, not proven broken.
+            if isinstance(exc, CollectionDeadlineExceeded) or _budget_exhausted():
+                deferred = [str(row.get("account_uid") or "") for row in accounts[index - 1:]]
+                break
             results[uid] = {"complete": False, "error": str(exc), "classes": {}}
+            finished.append(uid)
             _catalog_local_call(store.update,
                 "qianchuan_account",
                 {"last_status": "api_sync_failed", "last_error": str(exc)[:2000]},
                 where={"account_uid": uid},
+                _allow_deadline=True,
             )
+    # Finished accounts already committed every local write before the
+    # deadline; recording their outcome is not a late API result. Accounts
+    # cut off keep their previous catalog status and go first next pass.
     return _catalog_local_call(finalize_catalog_sync,
         owner_username=owner,
         complete_account_uids=complete,
         account_results=results,
-        refreshed_account_uids=[str(row.get("account_uid") or "") for row in accounts],
+        refreshed_account_uids=finished,
+        deferred_account_uids=deferred,
         db=store,
+        _allow_deadline=True,
     )
+
+
+def _budget_exhausted() -> bool:
+    context = current_collection_context()
+    return context is not None and context.remaining_seconds() <= 0
 
 
 def _next_pending_scope() -> tuple[bool, str]:
